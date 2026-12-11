@@ -1,0 +1,20 @@
+[package]
+name = "laravel-rust-discord"
+description = "Rust port of laravel-notification-channels/discord: Discord Bot API notification channel with message builder, DM channel resolution, and gateway setup command. Community package, not affiliated with Laravel."
+documentation = "https://docs.rs/laravel-rust-discord"
+readme = "README.md"
+keywords = ["laravel", "discord", "bot-api", "notifications", "laravel-notification"]
+categories = ["web-programming"]
+include = ["src/**", "examples/**", "README.md", "LICENSE", "NOTICE", "Cargo.toml"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+{
+    "name": "bowerbird-si/laravel-rust-discord-conformance",
+    "description": "The PHP oracle for laravel-rust-discord's conformance fixtures.",
+    "type": "project",
+    "license": "MIT",
+    "require": {
+        "php": "^8.4",
+        "laravel-notification-channels/discord": "1.8.0"
+    },
+    "config": {
+        "sort-packages": true
+    }
+}
