@@ -1,0 +1,615 @@
+//! Discord REST API client, endpoint validation, DM channel resolution, and response decoding.
+//!
+//! PHP: `NotificationChannels\Discord\Discord`.
+
+use std::fmt;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use url::{Host, Url};
+
+use crate::error::Error;
+use crate::gateway::{
+    GatewayEndpoint, GatewayIdentifyProperties, GatewayResolution, build_identify_payload,
+    parse_gateway_hello,
+};
+use crate::message::DiscordMessage;
+use crate::secret::{BotToken, WITHHELD_DESCRIPTION, sanitize_peer_message, sanitize_transport_message};
+use crate::snowflake::Snowflake;
+use crate::transport::{GatewayTransport, HttpMethod, HttpRequest, HttpResponse, Transport};
+use crate::{API_BASE_URI, MAX_RESPONSE_BYTES};
+
+/// Maximum `Retry-After` delay accepted when parsing rate-limit headers or JSON bodies (24 hours).
+const MAX_PARSED_RETRY_AFTER_SECS: f64 = 86_400.0;
+
+/// Validated Discord REST API base URI.
+///
+/// Permits `https://` to any host, or `http://` strictly on numeric loopback IP literals
+/// (`127.0.0.0/8` or `::1`) for local mock servers. Rejects userinfo, query strings, fragments,
+/// whitespace, control characters, and `..` path traversal segments. [`fmt::Debug`] prints only
+/// scheme, host, and optional port.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    base_uri: String,
+    safe_summary: String,
+    is_default_discord: bool,
+    is_loopback_http: bool,
+}
+
+impl Default for Endpoint {
+    fn default() -> Self {
+        Self {
+            base_uri: API_BASE_URI.to_owned(),
+            safe_summary: "https://discord.com".to_owned(),
+            is_default_discord: true,
+            is_loopback_http: false,
+        }
+    }
+}
+
+impl fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Endpoint").field(&self.safe_summary).finish()
+    }
+}
+
+impl Endpoint {
+    /// Returns the default Discord REST API endpoint (`https://discord.com/api`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Parses and validates a custom Discord API base URI, storing the canonical parsed URL
+    /// without a trailing slash.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidEndpoint`] without echoing the URL if the URI is malformed,
+    /// contains whitespace/control characters, userinfo, query/fragment, `..` segments, or uses
+    /// a non-HTTPS scheme outside numeric loopback addresses.
+    pub fn parse(raw: &str) -> Result<Self, Error> {
+        if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(Error::InvalidEndpoint(
+                "it must not be empty or contain whitespace or control characters",
+            ));
+        }
+        let Some((scheme_part, rest)) = raw.split_once("://") else {
+            return Err(Error::InvalidEndpoint("it must include a `://` scheme separator"));
+        };
+        if scheme_part.is_empty() || rest.is_empty() || rest.starts_with('/') {
+            return Err(Error::InvalidEndpoint("it is not a valid URL"));
+        }
+        if raw.contains("..") {
+            return Err(Error::InvalidEndpoint("it must not contain '..' segments"));
+        }
+
+        let trimmed = raw.trim_end_matches('/');
+        let Ok(url) = Url::parse(trimmed) else {
+            return Err(Error::InvalidEndpoint("it is not a valid URL"));
+        };
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(Error::InvalidEndpoint("it must not contain userinfo"));
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(Error::InvalidEndpoint(
+                "it must not contain a query string or fragment",
+            ));
+        }
+
+        let (is_default_discord, is_loopback_http) = match url.scheme() {
+            "https" => {
+                if !url.has_host() {
+                    return Err(Error::InvalidEndpoint("it must include a host"));
+                }
+                let is_discord = matches!(
+                    url.host(),
+                    Some(Host::Domain(domain))
+                        if domain.eq_ignore_ascii_case("discord.com")
+                            || domain.to_ascii_lowercase().ends_with(".discord.com")
+                            || domain.eq_ignore_ascii_case("discordapp.com")
+                            || domain.to_ascii_lowercase().ends_with(".discordapp.com")
+                );
+                (is_discord, false)
+            }
+            "http" => {
+                let is_numeric_loopback = match url.host() {
+                    Some(Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(Host::Ipv6(ip)) => ip.is_loopback(),
+                    Some(Host::Domain(_)) | None => false,
+                };
+                if !is_numeric_loopback {
+                    return Err(Error::InvalidEndpoint(
+                        "plain http is only allowed on numeric loopback addresses (127.0.0.0/8 or ::1)",
+                    ));
+                }
+                (false, true)
+            }
+            _ => {
+                return Err(Error::InvalidEndpoint(
+                    "scheme must be https (or http on numeric loopback)",
+                ));
+            }
+        };
+
+        let canonical = url.as_str().trim_end_matches('/').to_owned();
+        let host_str = url.host_str().unwrap_or("");
+        let safe_summary = match url.port() {
+            Some(port) => format!("{}://{host_str}:{port}", url.scheme()),
+            None => format!("{}://{host_str}", url.scheme()),
+        };
+
+        Ok(Self {
+            base_uri: canonical,
+            safe_summary,
+            is_default_discord,
+            is_loopback_http,
+        })
+    }
+
+    /// Returns the canonical normalized base URI without a trailing slash.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.base_uri
+    }
+
+    /// Returns `true` if this endpoint targets `https://discord.com` (or a subdomain).
+    #[must_use]
+    pub const fn is_default_discord_host(&self) -> bool {
+        self.is_default_discord
+    }
+
+    /// Returns `true` if this endpoint uses plain `http://` on a numeric loopback IP.
+    #[must_use]
+    pub const fn is_loopback_http(&self) -> bool {
+        self.is_loopback_http
+    }
+
+    /// Verifies that an outbound `request_url` targets this exact endpoint (same scheme, host,
+    /// port, base path prefix, no userinfo/query/fragment/`..`) and one of the known Discord
+    /// REST paths (`channels/<snowflake>/messages`, `users/@me/channels`, or `gateway`).
+    #[must_use]
+    pub fn matches_request_url(&self, request_url: &str) -> bool {
+        if request_url.is_empty()
+            || request_url.chars().any(|c| c.is_whitespace() || c.is_control())
+            || request_url.contains("..")
+        {
+            return false;
+        }
+        let Ok(base) = Url::parse(&self.base_uri) else {
+            return false;
+        };
+        let Ok(req) = Url::parse(request_url) else {
+            return false;
+        };
+        if !req.username().is_empty()
+            || req.password().is_some()
+            || req.query().is_some()
+            || req.fragment().is_some()
+        {
+            return false;
+        }
+        if req.scheme() != base.scheme()
+            || req.host() != base.host()
+            || req.port_or_known_default() != base.port_or_known_default()
+        {
+            return false;
+        }
+
+        let base_path = base.path().trim_end_matches('/');
+        let req_path = req.path();
+        let Some(rest) = req_path.strip_prefix(base_path) else {
+            return false;
+        };
+        let Some(relative) = rest.strip_prefix('/') else {
+            return false;
+        };
+
+        is_allowed_discord_path(relative)
+    }
+}
+
+/// Returns `true` when `raw_url` uses `http://` targeting a numeric IPv4/IPv6 loopback address.
+#[must_use]
+pub fn is_loopback_endpoint(raw_url: &str) -> bool {
+    let Ok(url) = Url::parse(raw_url) else {
+        return false;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
+    match url.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(Host::Domain(_)) | None => false,
+    }
+}
+
+fn is_allowed_discord_path(relative: &str) -> bool {
+    if relative == "users/@me/channels" || relative == "gateway" {
+        return true;
+    }
+    let mut parts = relative.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some("channels"), Some(id), Some("messages"), None) if Snowflake::parse(id).is_ok()
+    )
+}
+
+/// Framework-free Discord Bot REST API client.
+///
+/// PHP: `NotificationChannels\Discord\Discord`.
+pub struct Client<T> {
+    transport: T,
+    token: Option<BotToken>,
+    endpoint: Endpoint,
+    default_gateway: GatewayEndpoint,
+}
+
+impl<T> fmt::Debug for Client<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("endpoint", &self.endpoint)
+            .field("default_gateway", &self.default_gateway)
+            .field("has_token", &self.token.is_some())
+            .finish()
+    }
+}
+
+impl<T: Transport> Client<T> {
+    /// Creates a new Discord REST API client backed by `transport`.
+    #[must_use]
+    pub fn new(transport: T, token: Option<BotToken>) -> Self {
+        Self {
+            transport,
+            token,
+            endpoint: Endpoint::default(),
+            default_gateway: GatewayEndpoint::default(),
+        }
+    }
+
+    /// Configures a custom validated REST API base [`Endpoint`].
+    #[must_use]
+    pub fn with_endpoint(mut self, endpoint: Endpoint) -> Self {
+        self.endpoint = endpoint;
+        self
+    }
+
+    /// Configures a custom fallback [`GatewayEndpoint`] (defaults to `wss://gateway.discord.gg`).
+    #[must_use]
+    pub fn with_default_gateway(mut self, gateway: GatewayEndpoint) -> Self {
+        self.default_gateway = gateway;
+        self
+    }
+
+    /// Returns the configured REST API [`Endpoint`].
+    #[must_use]
+    pub const fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// Returns the configured fallback [`GatewayEndpoint`].
+    #[must_use]
+    pub const fn default_gateway(&self) -> &GatewayEndpoint {
+        &self.default_gateway
+    }
+
+    /// Returns `true` if a validated [`BotToken`] is configured on this client.
+    #[must_use]
+    pub const fn has_token(&self) -> bool {
+        self.token.is_some()
+    }
+
+    /// Sends a [`DiscordMessage`] to a Discord channel (`POST /channels/{channel_id}/messages`).
+    ///
+    /// PHP: `Discord::send($channel, $data)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::MissingToken`] if no token is configured, [`Error::InvalidSnowflake`] if
+    /// `channel_id` is not a valid Discord snowflake, or an HTTP/API/transport error on failure.
+    pub async fn send(&self, channel_id: impl AsRef<str>, message: &DiscordMessage) -> Result<Value, Error> {
+        self.send_raw(channel_id, &message.to_payload()).await
+    }
+
+    /// Sends a raw JSON payload object to a Discord channel (`POST /channels/{channel_id}/messages`).
+    ///
+    /// PHP: `Discord::send($channel, array $data)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::MissingToken`] if no token is configured, [`Error::InvalidSnowflake`] if
+    /// `channel_id` is not a valid Discord snowflake, [`Error::Serialization`] if serialization
+    /// fails, or an HTTP/API/transport error on failure.
+    pub async fn send_raw(&self, channel_id: impl AsRef<str>, payload: &Value) -> Result<Value, Error> {
+        let channel = Snowflake::parse(channel_id.as_ref())?;
+        self.request_post(&format!("channels/{}/messages", channel.as_str()), payload)
+            .await
+    }
+
+    /// Opens or retrieves a direct-message (DM) channel with a Discord user by their snowflake ID
+    /// (`POST /users/@me/channels`) and returns the validated channel [`Snowflake`].
+    ///
+    /// PHP: `Discord::getPrivateChannel($userId)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::MissingToken`] if no token is configured, [`Error::InvalidSnowflake`] if
+    /// `user_id` is not a valid Discord snowflake, [`Error::InvalidResponse`] if Discord's reply
+    /// lacks a valid snowflake `"id"`, or an HTTP/API/transport error on failure.
+    pub async fn get_private_channel(&self, user_id: impl AsRef<str>) -> Result<Snowflake, Error> {
+        let user = Snowflake::parse(user_id.as_ref())?;
+        let body = json!({ "recipient_id": user.as_str() });
+        let response = self.request_post("users/@me/channels", &body).await?;
+        let raw_id = response.get("id").and_then(Value::as_str).ok_or_else(|| {
+            Error::InvalidResponse(
+                "Discord private channel response did not include a string `id`".to_owned(),
+            )
+        })?;
+        Snowflake::parse(raw_id).map_err(|_| {
+            Error::InvalidResponse(
+                "Discord private channel response contained an invalid snowflake `id`".to_owned(),
+            )
+        })
+    }
+
+    /// Fetches and validates the Discord WebSocket gateway URL via `GET /gateway`.
+    ///
+    /// Does not send the `Authorization` header (matching Discord's public `/gateway` endpoint and
+    /// PHP's `SetupCommand::getGateway()`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an HTTP/API/transport error or [`Error::InvalidGatewayEndpoint`] /
+    /// [`Error::InvalidResponse`] if the endpoint cannot be fetched or fails validation.
+    pub async fn get_gateway(&self) -> Result<GatewayEndpoint, Error> {
+        let url = format!("{}/gateway", self.endpoint.as_str());
+        let request = HttpRequest {
+            method: HttpMethod::Get,
+            url,
+            headers: vec![("Accept".to_owned(), "application/json".to_owned())],
+            body: Vec::new(),
+        };
+        let token_str = self.token.as_ref().map_or("", BotToken::expose_secret);
+        let response =
+            self.transport.send(request).await.map_err(|err| {
+                Error::Communication(sanitize_transport_message(&err.to_string(), token_str))
+            })?;
+        let json = decode_response(&response, token_str)?;
+        decode_gateway_url(&json, &self.endpoint)
+    }
+
+    /// Fetches the gateway URL via [`Self::get_gateway`], falling back to the configured default
+    /// gateway endpoint (`wss://gateway.discord.gg`) when discovery fails.
+    ///
+    /// PHP: `SetupCommand::getGateway()`.
+    pub async fn get_gateway_or_default(&self) -> GatewayResolution {
+        match self.get_gateway().await {
+            Ok(endpoint) => GatewayResolution {
+                endpoint,
+                used_fallback: false,
+            },
+            Err(_) => GatewayResolution {
+                endpoint: self.default_gateway.clone(),
+                used_fallback: true,
+            },
+        }
+    }
+
+    /// Performs the one-time Discord WebSocket gateway identify exchange (`OP 2 Identify` ->
+    /// `OP 10 Hello`) used by `discord:setup`.
+    ///
+    /// PHP: `SetupCommand::handle()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::MissingToken`] if no token is configured, [`Error::Communication`] if
+    /// connecting or exchanging frames fails, or [`Error::Gateway`] if the gateway responds with
+    /// an opcode other than `10`.
+    pub async fn identify_gateway<G: GatewayTransport>(
+        &self,
+        gateway_transport: &G,
+        properties: &GatewayIdentifyProperties,
+    ) -> Result<GatewayResolution, Error> {
+        let token = self.token.as_ref().ok_or(Error::MissingToken)?;
+        let resolution = self.get_gateway_or_default().await;
+        self.identify_gateway_at(gateway_transport, &resolution.endpoint, properties, token)
+            .await?;
+        Ok(resolution)
+    }
+
+    /// Sends OP 2 Identify to a specific validated [`GatewayEndpoint`] and checks for OP 10 Hello.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Communication`] if the WebSocket exchange fails or [`Error::Gateway`] if
+    /// the gateway does not reply with OP 10 (`Hello`).
+    pub async fn identify_at<G: GatewayTransport>(
+        &self,
+        gateway_transport: &G,
+        gateway_endpoint: &GatewayEndpoint,
+        properties: &GatewayIdentifyProperties,
+    ) -> Result<(), Error> {
+        let token = self.token.as_ref().ok_or(Error::MissingToken)?;
+        self.identify_gateway_at(gateway_transport, gateway_endpoint, properties, token)
+            .await
+    }
+
+    async fn identify_gateway_at<G: GatewayTransport>(
+        &self,
+        gateway_transport: &G,
+        gateway_endpoint: &GatewayEndpoint,
+        properties: &GatewayIdentifyProperties,
+        token: &BotToken,
+    ) -> Result<(), Error> {
+        let outbound = build_identify_payload(token, properties)?;
+        let reply = gateway_transport
+            .exchange(gateway_endpoint, (*outbound).clone())
+            .await
+            .map_err(|err| {
+                Error::Communication(sanitize_transport_message(
+                    &err.to_string(),
+                    token.expose_secret(),
+                ))
+            })?;
+        parse_gateway_hello(&reply, token)
+    }
+
+    async fn request_post(&self, relative_path: &str, payload: &Value) -> Result<Value, Error> {
+        let token = self.token.as_ref().ok_or(Error::MissingToken)?;
+        let body = serde_json::to_vec(payload).map_err(|err| Error::Serialization(err.to_string()))?;
+        let url = format!(
+            "{}/{}",
+            self.endpoint.as_str(),
+            relative_path.trim_start_matches('/')
+        );
+        let request = HttpRequest {
+            method: HttpMethod::Post,
+            url,
+            headers: vec![
+                (
+                    "Authorization".to_owned(),
+                    format!("Bot {}", token.expose_secret()),
+                ),
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+                ("Accept".to_owned(), "application/json".to_owned()),
+            ],
+            body,
+        };
+        let response = self.transport.send(request).await.map_err(|err| {
+            Error::Communication(sanitize_transport_message(
+                &err.to_string(),
+                token.expose_secret(),
+            ))
+        })?;
+        decode_response(&response, token.expose_secret())
+    }
+}
+
+/// Decodes a Discord REST API [`HttpResponse`] fail-closed, redacting `token` from peer errors.
+///
+/// - Rejects bodies larger than [`MAX_RESPONSE_BYTES`] with [`Error::ResponseTooLarge`].
+/// - Rejects 3xx redirect responses with [`Error::Communication`].
+/// - Maps 4xx/5xx (and 1xx) statuses through [`decode_http_error`].
+/// - Requires 2xx responses to be valid JSON objects; maps JSON objects with `"code" > 0` to
+///   [`Error::Api`], matching PHP's `Arr::get($body, 'code', 0) > 0` rule.
+///
+/// # Errors
+///
+/// Returns the matching [`Error`] variant for oversized, redirected, HTTP error, API error, or
+/// malformed responses.
+pub fn decode_response(response: &HttpResponse, token: &str) -> Result<Value, Error> {
+    if response.body.len() > MAX_RESPONSE_BYTES {
+        return Err(Error::ResponseTooLarge {
+            limit: MAX_RESPONSE_BYTES,
+        });
+    }
+
+    if (300..400).contains(&response.status) {
+        return Err(Error::Communication(
+            "unexpected redirect response rejected".to_owned(),
+        ));
+    }
+
+    if !(200..300).contains(&response.status) {
+        return Err(decode_http_error(response, token));
+    }
+
+    let value: Value = serde_json::from_slice(&response.body)
+        .map_err(|_| Error::InvalidResponse("response body was not valid JSON".to_owned()))?;
+    let Some(obj) = value.as_object() else {
+        return Err(Error::InvalidResponse(
+            "response body was not a JSON object".to_owned(),
+        ));
+    };
+
+    if let Some(code) = obj.get("code").and_then(Value::as_i64)
+        && code > 0
+    {
+        let message = obj
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || WITHHELD_DESCRIPTION.to_owned(),
+                |raw| sanitize_peer_message(raw, token),
+            );
+        return Err(Error::Api { code, message });
+    }
+
+    Ok(value)
+}
+
+/// Builds a sanitized [`Error::Http`] from a non-2xx [`HttpResponse`].
+///
+/// PHP: `CouldNotSendNotification::serviceRespondedWithAnHttpError()`.
+#[must_use]
+pub fn decode_http_error(response: &HttpResponse, token: &str) -> Error {
+    let parsed = serde_json::from_slice::<Value>(&response.body).ok();
+    let obj = parsed.as_ref().and_then(Value::as_object);
+
+    let message = obj
+        .and_then(|map| map.get("message"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|raw| sanitize_peer_message(raw, token));
+
+    let api_code = obj.and_then(|map| map.get("code")).and_then(Value::as_i64);
+    let retry_after = parse_retry_after(&response.headers, parsed.as_ref());
+
+    Error::Http {
+        status: response.status,
+        message,
+        api_code,
+        retry_after,
+    }
+}
+
+/// Extracts and validates the `"url"` field from a `GET /gateway` JSON response.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidResponse`] if `"url"` is missing or empty, or
+/// [`Error::InvalidGatewayEndpoint`] if the URL fails validation against `api_endpoint`.
+pub fn decode_gateway_url(json: &Value, api_endpoint: &Endpoint) -> Result<GatewayEndpoint, Error> {
+    let raw = json
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::InvalidResponse("gateway response did not include a string `url`".to_owned())
+        })?;
+    GatewayEndpoint::parse_discovered(raw, api_endpoint)
+}
+
+/// Parses an optional rate-limit delay from HTTP `Retry-After` headers or a JSON `retry_after`
+/// field (seconds as integer or float). Returns `None` for negative, NaN, infinite, or
+/// unreasonably large values.
+#[must_use]
+pub fn parse_retry_after(headers: &[(String, String)], body: Option<&Value>) -> Option<Duration> {
+    if let Some(secs) = body
+        .and_then(|v| v.get("retry_after"))
+        .and_then(Value::as_f64)
+        .and_then(bounded_secs_to_duration)
+    {
+        return Some(secs);
+    }
+
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("retry-after")
+            && let Ok(secs) = value.trim().parse::<f64>()
+            && let Some(duration) = bounded_secs_to_duration(secs)
+        {
+            return Some(duration);
+        }
+    }
+
+    None
+}
+
+fn bounded_secs_to_duration(secs: f64) -> Option<Duration> {
+    if !secs.is_finite() || secs < 0.0 || secs > MAX_PARSED_RETRY_AFTER_SECS {
+        return None;
+    }
+    Duration::try_from_secs_f64(secs).ok()
+}

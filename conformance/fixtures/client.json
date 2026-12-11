@@ -1,0 +1,288 @@
+{
+    "cases": [
+        {
+            "id": "client:send:basic",
+            "request": {
+                "method": "POST",
+                "url": "https://discord.com/api/channels/123456789012345678/messages",
+                "headers": {
+                    "authorization": "Bot SYNTHETIC-DISCORD-BOT-TOKEN",
+                    "content-type": "application/json"
+                },
+                "json": {
+                    "content": "Hello, Discord!"
+                }
+            },
+            "outcome": {
+                "ok": true,
+                "result": {
+                    "id": "100000000000000001",
+                    "channel_id": "123456789012345678",
+                    "content": "Hello, Discord!"
+                }
+            }
+        },
+        {
+            "id": "client:send:leading-zero-channel",
+            "request": {
+                "method": "POST",
+                "url": "https://discord.com/api/channels/0123456789/messages",
+                "headers": {
+                    "authorization": "Bot SYNTHETIC-DISCORD-BOT-TOKEN",
+                    "content-type": "application/json"
+                },
+                "json": {
+                    "content": "Hello"
+                }
+            },
+            "outcome": {
+                "ok": true,
+                "result": {
+                    "id": "100000000000000001",
+                    "channel_id": "0123456789",
+                    "content": "Hello"
+                }
+            }
+        },
+        {
+            "id": "client:send:embed-and-components",
+            "request": {
+                "method": "POST",
+                "url": "https://discord.com/api/channels/123456789012345678/messages",
+                "headers": {
+                    "authorization": "Bot SYNTHETIC-DISCORD-BOT-TOKEN",
+                    "content-type": "application/json"
+                },
+                "json": {
+                    "content": "Hello, Discord!",
+                    "embeds": [
+                        {
+                            "title": "Object Title",
+                            "url": "https://discord.com"
+                        }
+                    ],
+                    "components": [
+                        {
+                            "type": 1,
+                            "components": [
+                                {
+                                    "type": 2,
+                                    "label": "Test",
+                                    "style": 1,
+                                    "custom_id": "primary"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            },
+            "outcome": {
+                "ok": true,
+                "result": {
+                    "id": "100000000000000001",
+                    "channel_id": "123456789012345678",
+                    "content": "Hello, Discord!"
+                }
+            }
+        },
+        {
+            "id": "client:private-channel:create",
+            "request": {
+                "method": "POST",
+                "url": "https://discord.com/api/users/@me/channels",
+                "headers": {
+                    "authorization": "Bot SYNTHETIC-DISCORD-BOT-TOKEN",
+                    "content-type": "application/json"
+                },
+                "json": {
+                    "recipient_id": "987654321098765432"
+                }
+            },
+            "outcome": {
+                "ok": true,
+                "result": "111222333444555666"
+            }
+        },
+        {
+            "id": "client:error:http-404-with-message",
+            "request": {
+                "method": "POST",
+                "url": "https://discord.com/api/channels/123456789012345678/messages",
+                "headers": {
+                    "authorization": "Bot SYNTHETIC-DISCORD-BOT-TOKEN",
+                    "content-type": "application/json"
+                },
+                "json": {
+                    "content": "a message"
+                }
+            },
+            "outcome": {
+                "ok": false,
+                "exception": "NotificationChannels\\Discord\\Exceptions\\CouldNotSendNotification",
+                "code": 404,
+                "message": "Discord responded with an HTTP error: 404: Unknown Channel"
+            }
+        },
+        {
+            "id": "client:error:http-401-unauthorized",
+            "request": {
+                "method": "POST",
+                "url": "https://discord.com/api/channels/123456789012345678/messages",
+                "headers": {
+                    "authorization": "Bot SYNTHETIC-DISCORD-BOT-TOKEN",
+                    "content-type": "application/json"
+                },
+                "json": {
+                    "content": "a message"
+                }
+            },
+            "outcome": {
+                "ok": false,
+                "exception": "NotificationChannels\\Discord\\Exceptions\\CouldNotSendNotification",
+                "code": 401,
+                "message": "Discord responded with an HTTP error: 401: 401: Unauthorized"
+            }
+        },
+        {
+            "id": "client:error:http-429-rate-limited",
+            "request": {
+                "method": "POST",
+                "url": "https://discord.com/api/channels/123456789012345678/messages",
+                "headers": {
+                    "authorization": "Bot SYNTHETIC-DISCORD-BOT-TOKEN",
+                    "content-type": "application/json"
+                },
+                "json": {
+                    "content": "a message"
+                }
+            },
+            "outcome": {
+                "ok": false,
+                "exception": "NotificationChannels\\Discord\\Exceptions\\CouldNotSendNotification",
+                "code": 429,
+                "message": "Discord responded with an HTTP error: 429: You are being rate limited."
+            }
+        },
+        {
+            "id": "client:error:http-500-no-json",
+            "request": {
+                "method": "POST",
+                "url": "https://discord.com/api/channels/123456789012345678/messages",
+                "headers": {
+                    "authorization": "Bot SYNTHETIC-DISCORD-BOT-TOKEN",
+                    "content-type": "application/json"
+                },
+                "json": {
+                    "content": "a message"
+                }
+            },
+            "outcome": {
+                "ok": false,
+                "exception": "NotificationChannels\\Discord\\Exceptions\\CouldNotSendNotification",
+                "code": 500,
+                "message": "Discord responded with an HTTP error: 500"
+            }
+        },
+        {
+            "id": "client:error:http-400-empty-message",
+            "request": {
+                "method": "POST",
+                "url": "https://discord.com/api/channels/123456789012345678/messages",
+                "headers": {
+                    "authorization": "Bot SYNTHETIC-DISCORD-BOT-TOKEN",
+                    "content-type": "application/json"
+                },
+                "json": {
+                    "content": "a message"
+                }
+            },
+            "outcome": {
+                "ok": false,
+                "exception": "NotificationChannels\\Discord\\Exceptions\\CouldNotSendNotification",
+                "code": 400,
+                "message": "Discord responded with an HTTP error: 400"
+            }
+        },
+        {
+            "id": "client:error:api-code-positive",
+            "request": {
+                "method": "POST",
+                "url": "https://discord.com/api/channels/123456789012345678/messages",
+                "headers": {
+                    "authorization": "Bot SYNTHETIC-DISCORD-BOT-TOKEN",
+                    "content-type": "application/json"
+                },
+                "json": {
+                    "content": "a message"
+                }
+            },
+            "outcome": {
+                "ok": false,
+                "exception": "NotificationChannels\\Discord\\Exceptions\\CouldNotSendNotification",
+                "code": 10003,
+                "message": "Discord responded with an API error: 10003: Unknown channel"
+            }
+        },
+        {
+            "id": "client:error:api-code-zero-ok",
+            "request": {
+                "method": "POST",
+                "url": "https://discord.com/api/channels/123456789012345678/messages",
+                "headers": {
+                    "authorization": "Bot SYNTHETIC-DISCORD-BOT-TOKEN",
+                    "content-type": "application/json"
+                },
+                "json": {
+                    "content": "a message"
+                }
+            },
+            "outcome": {
+                "ok": true,
+                "result": {
+                    "id": "100000000000000001",
+                    "code": 0
+                }
+            }
+        },
+        {
+            "id": "client:error:communication-connect",
+            "request": {
+                "method": "POST",
+                "url": "https://discord.com/api/channels/123456789012345678/messages",
+                "headers": {
+                    "authorization": "Bot SYNTHETIC-DISCORD-BOT-TOKEN",
+                    "content-type": "application/json"
+                },
+                "json": {
+                    "content": "a message"
+                }
+            },
+            "outcome": {
+                "ok": false,
+                "exception": "NotificationChannels\\Discord\\Exceptions\\CouldNotSendNotification",
+                "code": 0,
+                "message": "Communication with Discord failed: 0: Connection refused"
+            }
+        },
+        {
+            "id": "client:error:communication-unexpected",
+            "request": {
+                "method": "POST",
+                "url": "https://discord.com/api/channels/123456789012345678/messages",
+                "headers": {
+                    "authorization": "Bot SYNTHETIC-DISCORD-BOT-TOKEN",
+                    "content-type": "application/json"
+                },
+                "json": {
+                    "content": "a message"
+                }
+            },
+            "outcome": {
+                "ok": false,
+                "exception": "NotificationChannels\\Discord\\Exceptions\\CouldNotSendNotification",
+                "code": 0,
+                "message": "Communication with Discord failed: 0: Unexpected transport failure"
+            }
+        }
+    ]
+}

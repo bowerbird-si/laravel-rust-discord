@@ -1,0 +1,87 @@
+{
+    "cases": [
+        {
+            "id": "channel:send:full-message",
+            "request_count": 1,
+            "request": {
+                "method": "POST",
+                "url": "https://discord.com/api/channels/0123456789/messages",
+                "headers": {
+                    "authorization": "Bot SYNTHETIC-DISCORD-BOT-TOKEN",
+                    "content-type": "application/json"
+                },
+                "json": {
+                    "content": "Hello, Discord!",
+                    "embeds": [
+                        {
+                            "title": "Object Title",
+                            "url": "https://discord.com"
+                        }
+                    ],
+                    "components": [
+                        {
+                            "type": 1,
+                            "components": [
+                                {
+                                    "type": 2,
+                                    "label": "Test",
+                                    "style": 1,
+                                    "custom_id": "primary"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            },
+            "outcome": {
+                "ok": true,
+                "result": {
+                    "id": "100000000000000001",
+                    "channel_id": "0123456789",
+                    "content": "Hello, Discord!"
+                }
+            }
+        },
+        {
+            "id": "channel:send:body-only",
+            "request_count": 1,
+            "request": {
+                "method": "POST",
+                "url": "https://discord.com/api/channels/123456789012345678/messages",
+                "headers": {
+                    "authorization": "Bot SYNTHETIC-DISCORD-BOT-TOKEN",
+                    "content-type": "application/json"
+                },
+                "json": {
+                    "content": "Plain body"
+                }
+            },
+            "outcome": {
+                "ok": true,
+                "result": {
+                    "id": "100000000000000001",
+                    "channel_id": "123456789012345678",
+                    "content": "Plain body"
+                }
+            }
+        },
+        {
+            "id": "channel:skip:null-route",
+            "request_count": 0,
+            "to_discord_called": false,
+            "outcome": {
+                "ok": true,
+                "result": null
+            }
+        },
+        {
+            "id": "channel:skip:empty-string-route",
+            "request_count": 0,
+            "to_discord_called": false,
+            "outcome": {
+                "ok": true,
+                "result": null
+            }
+        }
+    ]
+}

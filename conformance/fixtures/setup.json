@@ -1,0 +1,180 @@
+{
+    "cases": [
+        {
+            "id": "setup:gateway:success",
+            "request": {
+                "method": "GET",
+                "url": "https://discord.com/api/gateway",
+                "headers": {},
+                "json": null
+            },
+            "gateway": "wss://test-gateway.discord.gg",
+            "messages": []
+        },
+        {
+            "id": "setup:gateway:fallback-http-error",
+            "request": {
+                "method": "GET",
+                "url": "https://discord.com/api/gateway",
+                "headers": {},
+                "json": null
+            },
+            "gateway": "wss://gateway.discord.gg",
+            "messages": [
+                {
+                    "level": "warn",
+                    "text": "Could not get a websocket gateway address, defaulting to 'wss://gateway.discord.gg'."
+                }
+            ]
+        },
+        {
+            "id": "setup:gateway:fallback-missing-url",
+            "request": {
+                "method": "GET",
+                "url": "https://discord.com/api/gateway",
+                "headers": {},
+                "json": null
+            },
+            "gateway": "wss://gateway.discord.gg",
+            "messages": []
+        },
+        {
+            "id": "setup:missing-token",
+            "exit_code": -1,
+            "messages": [
+                {
+                    "level": "error",
+                    "text": "You must paste your Discord token (App Bot User token) into your `services.php` config file."
+                },
+                {
+                    "level": "error",
+                    "text": "View the README for more info: https://github.com/laravel-notification-channels/discord#installation"
+                }
+            ],
+            "request_count": 0,
+            "socket_count": 0
+        },
+        {
+            "id": "setup:invite-decline",
+            "exit_code": -1,
+            "prompts": [
+                {
+                    "type": "confirm",
+                    "question": "Is the bot already added to your server?",
+                    "default": false,
+                    "answer": false
+                },
+                {
+                    "type": "ask",
+                    "question": "What is your Discord app client ID?",
+                    "answer": "987654321098765432"
+                },
+                {
+                    "type": "confirm",
+                    "question": "Continue?",
+                    "default": true,
+                    "answer": false
+                }
+            ],
+            "messages": [
+                {
+                    "level": "warn",
+                    "text": "Add the bot to your server by visiting this link: https://discord.com/oauth2/authorize?&client_id=987654321098765432&scope=bot&permissions=0"
+                }
+            ],
+            "request_count": 0,
+            "socket_count": 0
+        },
+        {
+            "id": "setup:identify:success",
+            "exit_code": 0,
+            "prompts": [
+                {
+                    "type": "confirm",
+                    "question": "Is the bot already added to your server?",
+                    "default": false,
+                    "answer": true
+                }
+            ],
+            "messages": [
+                {
+                    "level": "warn",
+                    "text": "Attempting to identify the bot with Discord's websocket gateway..."
+                },
+                {
+                    "level": "warn",
+                    "text": "Connecting to 'wss://gateway.discord.gg'..."
+                },
+                {
+                    "level": "info",
+                    "text": "Your bot has been identified by Discord and can now send API requests!"
+                }
+            ],
+            "gateway_url": "wss://gateway.discord.gg",
+            "sent_payload": {
+                "op": 2,
+                "d": {
+                    "token": "SYNTHETIC-DISCORD-BOT-TOKEN",
+                    "properties": {
+                        "$os": "Linux",
+                        "$browser": "laravel-notification-channels-discord",
+                        "$device": "laravel-notification-channels-discord"
+                    }
+                }
+            }
+        },
+        {
+            "id": "setup:identify:non-hello-error",
+            "exit_code": -1,
+            "prompts": [
+                {
+                    "type": "confirm",
+                    "question": "Is the bot already added to your server?",
+                    "default": false,
+                    "answer": false
+                },
+                {
+                    "type": "ask",
+                    "question": "What is your Discord app client ID?",
+                    "answer": "987654321098765432"
+                },
+                {
+                    "type": "confirm",
+                    "question": "Continue?",
+                    "default": true,
+                    "answer": true
+                }
+            ],
+            "messages": [
+                {
+                    "level": "warn",
+                    "text": "Add the bot to your server by visiting this link: https://discord.com/oauth2/authorize?&client_id=987654321098765432&scope=bot&permissions=0"
+                },
+                {
+                    "level": "warn",
+                    "text": "Attempting to identify the bot with Discord's websocket gateway..."
+                },
+                {
+                    "level": "warn",
+                    "text": "Connecting to 'wss://gateway.discord.gg'..."
+                },
+                {
+                    "level": "error",
+                    "text": "Discord responded with an error while trying to identify the bot: {\"op\":4004}"
+                }
+            ],
+            "gateway_url": "wss://gateway.discord.gg",
+            "sent_payload": {
+                "op": 2,
+                "d": {
+                    "token": "SYNTHETIC-DISCORD-BOT-TOKEN",
+                    "properties": {
+                        "$os": "Linux",
+                        "$browser": "laravel-notification-channels-discord",
+                        "$device": "laravel-notification-channels-discord"
+                    }
+                }
+            }
+        }
+    ]
+}

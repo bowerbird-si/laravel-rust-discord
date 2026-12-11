@@ -1,0 +1,350 @@
+//! Discord WebSocket gateway endpoint validation, OP 2 Identify payload construction,
+//! OP 10 Hello decoding, and OAuth2 invite URL builder.
+//!
+//! PHP: `NotificationChannels\Discord\Commands\SetupCommand`.
+
+use std::fmt;
+
+use serde_json::{Value, json};
+use url::{Host, Url};
+use zeroize::Zeroizing;
+
+use crate::client::Endpoint;
+use crate::error::Error;
+use crate::secret::{BotToken, sanitize_gateway_error};
+use crate::snowflake::Snowflake;
+use crate::{DEFAULT_GATEWAY_URI, MAX_GATEWAY_FRAME_BYTES};
+
+/// Validated Discord WebSocket gateway URI.
+///
+/// Permits `wss://` to any host, or `ws://` strictly on numeric loopback IP literals
+/// (`127.0.0.0/8` or `::1`) for local mock gateway servers. Rejects userinfo, fragments,
+/// whitespace, control characters, and `..` path segments. [`fmt::Debug`] prints only scheme,
+/// host, and optional port.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GatewayEndpoint {
+    uri: String,
+    safe_summary: String,
+    is_loopback_ws: bool,
+}
+
+impl Default for GatewayEndpoint {
+    fn default() -> Self {
+        Self {
+            uri: DEFAULT_GATEWAY_URI.to_owned(),
+            safe_summary: DEFAULT_GATEWAY_URI.to_owned(),
+            is_loopback_ws: false,
+        }
+    }
+}
+
+impl fmt::Debug for GatewayEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("GatewayEndpoint")
+            .field(&self.safe_summary)
+            .finish()
+    }
+}
+
+impl GatewayEndpoint {
+    /// Returns the default Discord gateway endpoint (`wss://gateway.discord.gg`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Parses and validates a WebSocket gateway URI.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidGatewayEndpoint`] without echoing the URL if the URI is malformed,
+    /// contains whitespace/control characters, userinfo, fragments, `..`, or uses `ws://` outside
+    /// numeric loopback addresses.
+    pub fn parse(raw: &str) -> Result<Self, Error> {
+        if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(Error::InvalidGatewayEndpoint(
+                "it must not be empty or contain whitespace or control characters",
+            ));
+        }
+        let Some((scheme_part, rest)) = raw.split_once("://") else {
+            return Err(Error::InvalidGatewayEndpoint(
+                "it must include a `://` scheme separator",
+            ));
+        };
+        if scheme_part.is_empty() || rest.is_empty() || rest.starts_with('/') {
+            return Err(Error::InvalidGatewayEndpoint("it is not a valid URL"));
+        }
+
+        let trimmed = raw.trim_end_matches('/');
+        let Ok(url) = Url::parse(trimmed) else {
+            return Err(Error::InvalidGatewayEndpoint("it is not a valid URL"));
+        };
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(Error::InvalidGatewayEndpoint("it must not contain userinfo"));
+        }
+        if url.fragment().is_some() {
+            return Err(Error::InvalidGatewayEndpoint("it must not contain a fragment"));
+        }
+        if raw.contains("..") {
+            return Err(Error::InvalidGatewayEndpoint("it must not contain '..' segments"));
+        }
+        if let Some(query) = url.query()
+            && !query
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'=' | b'&' | b'_' | b'-' | b'.'))
+        {
+            return Err(Error::InvalidGatewayEndpoint(
+                "query contains disallowed characters",
+            ));
+        }
+
+        let is_loopback_ws = match url.scheme() {
+            "wss" => {
+                if !url.has_host() {
+                    return Err(Error::InvalidGatewayEndpoint("it must include a host"));
+                }
+                false
+            }
+            "ws" => {
+                let is_numeric_loopback = match url.host() {
+                    Some(Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(Host::Ipv6(ip)) => ip.is_loopback(),
+                    Some(Host::Domain(_)) | None => false,
+                };
+                if !is_numeric_loopback {
+                    return Err(Error::InvalidGatewayEndpoint(
+                        "plain ws is only allowed on numeric loopback addresses (127.0.0.0/8 or ::1)",
+                    ));
+                }
+                true
+            }
+            _ => {
+                return Err(Error::InvalidGatewayEndpoint(
+                    "scheme must be wss (or ws on numeric loopback)",
+                ));
+            }
+        };
+
+        let canonical = canonicalize_ws_url(&url);
+        let host_str = url.host_str().unwrap_or("");
+        let safe_summary = match url.port() {
+            Some(port) => format!("{}://{host_str}:{port}", url.scheme()),
+            None => format!("{}://{host_str}", url.scheme()),
+        };
+
+        Ok(Self {
+            uri: canonical,
+            safe_summary,
+            is_loopback_ws,
+        })
+    }
+
+    /// Validates a gateway URL returned by `GET /gateway` against the configured REST `api_endpoint`.
+    ///
+    /// When `api_endpoint` targets Discord's default production domain (`discord.com` /
+    /// `*.discord.com`), the discovered gateway MUST use `wss://` on `discord.gg` or
+    /// `*.discord.gg` so an unexpected peer response cannot exfiltrate the bot token to a
+    /// third-party host. Custom `https://` API endpoints require `wss://`; loopback `http://`
+    /// API endpoints allow `ws://` or `wss://` on numeric loopback only.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidGatewayEndpoint`] if the URL is invalid or violates the host/scheme
+    /// policy for `api_endpoint`.
+    pub fn parse_discovered(raw: &str, api_endpoint: &Endpoint) -> Result<Self, Error> {
+        let gw = Self::parse(raw)?;
+        let Ok(url) = Url::parse(&gw.uri) else {
+            return Err(Error::InvalidGatewayEndpoint("it is not a valid URL"));
+        };
+
+        if api_endpoint.is_default_discord_host() {
+            if url.scheme() != "wss" {
+                return Err(Error::InvalidGatewayEndpoint(
+                    "discovered gateway for discord.com must use wss",
+                ));
+            }
+            let allowed_host = matches!(
+                url.host(),
+                Some(Host::Domain(domain))
+                    if domain.eq_ignore_ascii_case("discord.gg")
+                        || domain.to_ascii_lowercase().ends_with(".discord.gg")
+            );
+            if !allowed_host {
+                return Err(Error::InvalidGatewayEndpoint(
+                    "discovered gateway host must be discord.gg or a subdomain of discord.gg",
+                ));
+            }
+        } else if api_endpoint.is_loopback_http() {
+            let is_numeric_loopback = matches!(
+                url.host(),
+                Some(Host::Ipv4(ip)) if ip.is_loopback()
+            ) || matches!(
+                url.host(),
+                Some(Host::Ipv6(ip)) if ip.is_loopback()
+            );
+            if !is_numeric_loopback {
+                return Err(Error::InvalidGatewayEndpoint(
+                    "discovered gateway for a loopback API endpoint must also target numeric loopback",
+                ));
+            }
+        } else if url.scheme() != "wss" {
+            return Err(Error::InvalidGatewayEndpoint(
+                "discovered gateway for an https API endpoint must use wss",
+            ));
+        }
+
+        Ok(gw)
+    }
+
+    /// Returns the normalized canonical WebSocket gateway URI.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.uri
+    }
+
+    /// Returns a safe scheme+host(+port) summary suitable for logs and console warnings.
+    #[must_use]
+    pub fn safe_summary(&self) -> &str {
+        &self.safe_summary
+    }
+
+    /// Returns `true` if this gateway targets a cleartext `ws://` numeric loopback endpoint.
+    #[must_use]
+    pub const fn is_loopback_ws(&self) -> bool {
+        self.is_loopback_ws
+    }
+}
+
+/// Result of resolving the Discord gateway URL (`GET /gateway` with fallback to default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayResolution {
+    /// The resolved, validated gateway endpoint.
+    pub endpoint: GatewayEndpoint,
+    /// `true` when `GET /gateway` failed or returned an unusable URL and the default was used.
+    pub used_fallback: bool,
+}
+
+/// Client connection properties sent inside the Discord gateway OP 2 Identify payload.
+///
+/// PHP: `$properties` in `SetupCommand::handle()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayIdentifyProperties {
+    /// Operating system name (`$os`, for example `"linux"` or `"Linux"`).
+    pub os: String,
+    /// Client library name (`$browser`).
+    pub browser: String,
+    /// Client device name (`$device`).
+    pub device: String,
+}
+
+impl Default for GatewayIdentifyProperties {
+    fn default() -> Self {
+        Self {
+            os: std::env::consts::OS.to_owned(),
+            browser: "laravel-notification-channels-discord".to_owned(),
+            device: "laravel-notification-channels-discord".to_owned(),
+        }
+    }
+}
+
+impl GatewayIdentifyProperties {
+    /// Creates custom gateway identify properties.
+    #[must_use]
+    pub fn new(os: impl Into<String>, browser: impl Into<String>, device: impl Into<String>) -> Self {
+        Self {
+            os: os.into(),
+            browser: browser.into(),
+            device: device.into(),
+        }
+    }
+}
+
+/// Builds the Discord gateway OP 2 Identify JSON frame in zeroizing memory.
+///
+/// PHP: `SetupCommand::handle()` (`op: 2`, `d.token`, `d.properties`).
+///
+/// # Errors
+///
+/// Returns [`Error::Serialization`] if JSON serialization fails.
+pub fn build_identify_payload(
+    token: &BotToken,
+    properties: &GatewayIdentifyProperties,
+) -> Result<Zeroizing<String>, Error> {
+    let payload = json!({
+        "op": 2,
+        "d": {
+            "token": token.expose_secret(),
+            "properties": {
+                "$os": properties.os,
+                "$browser": properties.browser,
+                "$device": properties.device,
+            },
+        },
+    });
+    serde_json::to_string(&payload)
+        .map(Zeroizing::new)
+        .map_err(|err| Error::Serialization(err.to_string()))
+}
+
+/// Validates a Discord gateway reply text frame, succeeding only on OP 10 (`Hello`).
+///
+/// Fails closed if the frame exceeds [`MAX_GATEWAY_FRAME_BYTES`], is not valid JSON, or
+/// does not contain `"op": 10`. Error diagnostics never echo raw untrusted peer text.
+///
+/// PHP: `Arr::get(json_decode($response, true), 'op') === 10` in `SetupCommand::handle()`.
+///
+/// # Errors
+///
+/// Returns [`Error::Gateway`] if the frame is oversized, malformed, or carries an opcode other
+/// than `10`.
+pub fn parse_gateway_hello(raw_frame: &str, token: &BotToken) -> Result<(), Error> {
+    if raw_frame.len() > MAX_GATEWAY_FRAME_BYTES {
+        return Err(Error::Gateway(format!(
+            "gateway frame exceeded the {MAX_GATEWAY_FRAME_BYTES}-byte limit"
+        )));
+    }
+    let op = serde_json::from_str::<Value>(raw_frame)
+        .ok()
+        .and_then(|v| v.get("op").and_then(Value::as_i64));
+    if op == Some(10) {
+        return Ok(());
+    }
+    Err(Error::Gateway(sanitize_gateway_error(
+        raw_frame,
+        token.expose_secret(),
+    )))
+}
+
+/// Builds the Discord OAuth2 bot invite URL for a validated application [`Snowflake`] client ID.
+///
+/// PHP: `SetupCommand::handle()` invite link (without PHP's stray `?&` query separator).
+///
+/// ```
+/// use laravel_rust_discord_core::{Snowflake, build_oauth_authorize_url};
+///
+/// let client_id = Snowflake::parse("987654321098765432")?;
+/// assert_eq!(
+///     build_oauth_authorize_url(&client_id),
+///     "https://discord.com/oauth2/authorize?client_id=987654321098765432&scope=bot&permissions=0"
+/// );
+/// # Ok::<(), laravel_rust_discord_core::Error>(())
+/// ```
+#[must_use]
+pub fn build_oauth_authorize_url(client_id: &Snowflake) -> String {
+    format!(
+        "https://discord.com/oauth2/authorize?client_id={}&scope=bot&permissions=0",
+        client_id.as_str()
+    )
+}
+
+fn canonicalize_ws_url(url: &Url) -> String {
+    let mut s = url.as_str().to_owned();
+    if url.query().is_none() && url.path() == "/" && s.ends_with('/') {
+        s.pop();
+    } else if url.query().is_none() {
+        while s.ends_with('/') {
+            s.pop();
+        }
+    }
+    s
+}
