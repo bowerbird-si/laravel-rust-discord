@@ -30,10 +30,11 @@ pub struct SentMessage {
 
 /// A recorded gateway identify attempt captured by [`DiscordFake`].
 ///
-/// Never exposes the bot token.
+/// Never exposes the bot token, custom gateway paths, or query parameters; `gateway_url` holds
+/// only [`GatewayEndpoint::safe_summary`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedGatewayIdentify {
-    /// Safe summary of the gateway URL (`wss://...` or `ws://127.0.0.1:...`).
+    /// Safe origin summary of the gateway URL (`wss://host[:port]` or `ws://127.0.0.1[:port]`).
     pub gateway_url: String,
     /// Whether gateway discovery used the fallback URL.
     pub used_fallback: bool,
@@ -203,15 +204,18 @@ impl FakeState {
         Snowflake::from_u64(synthetic_id)
     }
 
-    pub(crate) fn gateway_resolution(&self) -> GatewayResolution {
-        self.record
+    pub(crate) fn gateway_resolution(&self) -> Result<GatewayResolution, Error> {
+        let guard = self
+            .record
             .lock()
-            .ok()
-            .and_then(|g| g.gateway_resolution.clone())
+            .map_err(|_| Error::Communication("fake state lock poisoned".to_owned()))?;
+        Ok(guard
+            .gateway_resolution
+            .clone()
             .unwrap_or_else(|| GatewayResolution {
                 endpoint: GatewayEndpoint::default(),
                 used_fallback: false,
-            })
+            }))
     }
 
     pub(crate) fn record_gateway_identify(
@@ -224,7 +228,7 @@ impl FakeState {
             .lock()
             .map_err(|_| Error::Communication("fake state lock poisoned".to_owned()))?;
         guard.gateway_identifications.push(RecordedGatewayIdentify {
-            gateway_url: resolution.endpoint.as_str().to_owned(),
+            gateway_url: resolution.endpoint.safe_summary().to_owned(),
             used_fallback: resolution.used_fallback,
             os: properties.os.clone(),
             browser: properties.browser.clone(),
@@ -299,7 +303,7 @@ pub struct DiscordFake {
 impl DiscordFake {
     /// Queues a scripted [`Failure`] for the next REST send or private-channel call.
     pub fn fail_next(&self, failure: Failure) -> &Self {
-        if let Some(state) = self.discord.fake() {
+        if let Ok(Some(state)) = self.discord.fake() {
             state.push_failure(failure);
         }
         self
@@ -307,7 +311,7 @@ impl DiscordFake {
 
     /// Queues a scripted [`Failure`] for the next `discord:setup` gateway identify call.
     pub fn fail_gateway_next(&self, failure: Failure) -> &Self {
-        if let Some(state) = self.discord.fake() {
+        if let Ok(Some(state)) = self.discord.fake() {
             state.push_gateway_failure(failure);
         }
         self
@@ -316,7 +320,7 @@ impl DiscordFake {
     /// Maps `user_id` to a specific synthetic DM `channel_id` returned by
     /// [`Discord::get_private_channel`].
     pub fn map_private_channel(&self, user_id: Snowflake, channel_id: Snowflake) -> &Self {
-        if let Some(state) = self.discord.fake() {
+        if let Ok(Some(state)) = self.discord.fake() {
             state.map_private_channel(user_id, channel_id);
         }
         self
@@ -324,7 +328,7 @@ impl DiscordFake {
 
     /// Configures the gateway endpoint and fallback flag returned by gateway discovery.
     pub fn respond_gateway(&self, endpoint: GatewayEndpoint, used_fallback: bool) -> &Self {
-        if let Some(state) = self.discord.fake() {
+        if let Ok(Some(state)) = self.discord.fake() {
             state.set_gateway_resolution(GatewayResolution {
                 endpoint,
                 used_fallback,
@@ -335,7 +339,7 @@ impl DiscordFake {
 
     /// Clears all recorded messages, DM requests, gateway calls, and queued failures.
     pub fn reset(&self) -> &Self {
-        if let Some(state) = self.discord.fake() {
+        if let Ok(Some(state)) = self.discord.fake() {
             state.clear();
         }
         self
@@ -344,7 +348,12 @@ impl DiscordFake {
     /// Returns all recorded messages in send order.
     #[must_use]
     pub fn sent(&self) -> Vec<SentMessage> {
-        self.discord.fake().map(|s| s.sent()).unwrap_or_default()
+        self.discord
+            .fake()
+            .ok()
+            .flatten()
+            .map(|s| s.sent())
+            .unwrap_or_default()
     }
 
     /// Returns recorded messages targeting `channel_id`.
@@ -361,6 +370,8 @@ impl DiscordFake {
     pub fn private_channel_requests(&self) -> Vec<Snowflake> {
         self.discord
             .fake()
+            .ok()
+            .flatten()
             .map(|s| s.private_channel_requests())
             .unwrap_or_default()
     }
@@ -370,6 +381,8 @@ impl DiscordFake {
     pub fn gateway_identifications(&self) -> Vec<RecordedGatewayIdentify> {
         self.discord
             .fake()
+            .ok()
+            .flatten()
             .map(|s| s.gateway_identifications())
             .unwrap_or_default()
     }
@@ -408,13 +421,14 @@ impl DiscordFake {
 /// Installs a fake on the current application's [`Discord`] service.
 ///
 /// Intercepts sends through [`crate::DiscordChannel`], [`Discord::send`], [`Discord::send_raw`],
-/// [`Discord::get_private_channel`], and `discord:setup` gateway calls. Direct calls on
-/// [`Discord::client`] still use the live HTTP transport. Refuses outside `APP_ENV=testing` so
-/// production code cannot silence notifications.
+/// [`Discord::get_private_channel`], and `discord:setup` gateway calls (even without a configured
+/// bot token). Direct calls on [`Discord::client`] still use the live HTTP transport. Refuses
+/// outside `APP_ENV=testing` so production code cannot silence notifications.
 ///
 /// # Errors
 ///
-/// Returns an error if the service cannot be resolved or `APP_ENV` is not `testing`.
+/// Returns an error if the service cannot be resolved, `APP_ENV` is not `testing`, or the fake
+/// state lock is poisoned.
 pub async fn fake() -> laravel::Result<DiscordFake> {
     let discord = (*laravel::resolve::<Discord>().await?).clone();
     if !matches!(laravel::config().app.env, Environment::Testing) {
@@ -423,7 +437,7 @@ pub async fn fake() -> laravel::Result<DiscordFake> {
             "the Discord fake can only be installed in the testing environment (APP_ENV=testing)",
         ));
     }
-    discord.set_fake(Some(FakeState::default()));
+    discord.set_fake(Some(FakeState::default()))?;
     Ok(DiscordFake { discord })
 }
 
@@ -431,9 +445,9 @@ pub async fn fake() -> laravel::Result<DiscordFake> {
 ///
 /// # Errors
 ///
-/// Returns an error if the service cannot be resolved.
+/// Returns an error if the service cannot be resolved or the fake state lock is poisoned.
 pub async fn restore() -> laravel::Result<()> {
     let discord = (*laravel::resolve::<Discord>().await?).clone();
-    discord.set_fake(None);
+    discord.set_fake(None)?;
     Ok(())
 }

@@ -3,12 +3,14 @@
 //! Discord authenticates REST requests with the `Authorization: Bot <token>` header and
 //! gateway identify frames with `{"op":2,"d":{"token":"<token>",...}}`. This module validates
 //! tokens before they reach any header or JSON frame, stores them in zeroizing memory, and
-//! strips raw, partial, or percent-encoded credentials from errors and `Debug` output.
+//! fails closed when sanitizing untrusted peer or transport diagnostics.
 
 use std::fmt;
 
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+use crate::MAX_GATEWAY_FRAME_BYTES;
 use crate::error::Error;
 
 /// Maximum accepted length of a Discord bot token in bytes.
@@ -17,8 +19,84 @@ const MAX_TOKEN_LEN: usize = 256;
 /// Placeholder substituted whenever a bot token is redacted from a string.
 pub const REDACTED: &str = "[redacted]";
 
-/// Safe diagnostic used when a peer-supplied error message contains credential-like text.
+/// Safe diagnostic used when a peer-supplied error message is unrecognized or contains
+/// credential-like text.
 pub const WITHHELD_DESCRIPTION: &str = "error description withheld";
+
+/// Recognized harmless Discord REST API error descriptions preserved in `Error::Http` and
+/// `Error::Api` when no token overlap or control characters are present.
+///
+/// Any peer message outside this explicit allowlist fails closed to [`WITHHELD_DESCRIPTION`]
+/// so a hostile peer cannot exfiltrate split or encoded credentials through error diagnostics.
+const ALLOWED_PEER_MESSAGES: &[&str] = &[
+    "401: unauthorized",
+    "404: not found",
+    "405: method not allowed",
+    "bad gateway",
+    "bad request",
+    "cannot execute action on a dm channel",
+    "cannot execute action on a system message",
+    "cannot send an empty message",
+    "cannot send messages to this user",
+    "forbidden",
+    "gateway timeout",
+    "internal server error",
+    "invalid form body",
+    "invalid oauth2 access token",
+    "maximum number of components reached",
+    "maximum number of embeds reached",
+    "message content is too long",
+    "missing access",
+    "missing permissions",
+    "not found",
+    "service unavailable",
+    "the resource is being rate limited.",
+    "too many requests",
+    "unauthorized",
+    "unknown account",
+    "unknown application",
+    "unknown channel",
+    "unknown guild",
+    "unknown integration",
+    "unknown member",
+    "unknown message",
+    "unknown role",
+    "unknown user",
+    "unknown webhook",
+    "you are being rate limited.",
+];
+
+/// Recognized fixed local transport error diagnostics preserved by [`sanitize_transport_message`].
+const ALLOWED_TRANSPORT_MESSAGES: &[&str] = &[
+    "connection refused",
+    "connection to discord failed",
+    "connection to discord gateway failed",
+    "disallowed discord gateway scheme",
+    "discord gateway closed the connection before replying",
+    "discord gateway closed the connection without replying",
+    "discord gateway sent an unexpected non-text frame",
+    "discord gateway websocket error",
+    "failed configuring tls for gateway",
+    "failed reading discord response body",
+    "gateway frame exceeded size limit",
+    "gateway identify timed out",
+    "gateway sent too many control frames before replying",
+    "gateway tcp connect timed out",
+    "gateway tls handshake failed",
+    "gateway tls handshake timed out",
+    "gateway url missing host",
+    "gateway url missing port",
+    "http transport error",
+    "invalid discord gateway url",
+    "invalid gateway tls server name",
+    "no no-proxy http client configured for loopback endpoint",
+    "request timed out",
+    "request url does not match the configured discord endpoint",
+    "unexpected gateway redirect rejected",
+    "unexpected redirect rejected",
+    "unexpected transport failure",
+    "unsupported http method for discord api",
+];
 
 /// A validated Discord bot token that redacts itself from [`fmt::Debug`] and zeroizes its
 /// backing buffer on drop.
@@ -26,24 +104,28 @@ pub const WITHHELD_DESCRIPTION: &str = "error description withheld";
 /// Intentionally implements neither [`fmt::Display`] nor `serde::Serialize` so it can never
 /// leak into logs, formatted strings, or serialized notification summaries. Call
 /// [`BotToken::expose_secret`] only when building an outbound HTTP header or gateway frame.
+///
+/// Equality compares token bytes using `subtle::ConstantTimeEq` (tokens of different lengths
+/// return `false` immediately; byte contents of equal-length tokens are compared in constant time).
 #[derive(Clone)]
 pub struct BotToken(Zeroizing<String>);
 
 impl BotToken {
     /// Validates and wraps a Discord bot token.
     ///
-    /// Accepts non-empty ASCII tokens up to 256 bytes consisting only of letters, digits,
-    /// `.`, `_`, `-`, `:`, and `=`. Rejects whitespace, control characters (preventing HTTP
-    /// header injection), path separators (`/` or `\`), quotes, and `..`.
+    /// Wraps the owned string in [`Zeroizing`] before validating so rejected inputs are also
+    /// cleared on drop. Accepts non-empty ASCII tokens up to 256 bytes consisting only of
+    /// letters, digits, `.`, `_`, `-`, `:`, and `=`. Rejects whitespace, control characters
+    /// (preventing HTTP header injection), path separators (`/` or `\`), quotes, and `..`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::MissingToken`] if the token is empty or whitespace-only, or
     /// [`Error::InvalidToken`] if it exceeds length limits or contains disallowed characters.
     pub fn new(raw: impl Into<String>) -> Result<Self, Error> {
-        let token = raw.into();
+        let token = Zeroizing::new(raw.into());
         validate_token(&token)?;
-        Ok(Self(Zeroizing::new(token)))
+        Ok(Self(token))
     }
 
     /// Exposes the raw token string for outbound request construction.
@@ -55,7 +137,7 @@ impl BotToken {
 
 impl PartialEq for BotToken {
     fn eq(&self, other: &Self) -> bool {
-        constant_time_eq(self.0.as_bytes(), other.0.as_bytes())
+        bool::from(self.0.as_bytes().ct_eq(other.0.as_bytes()))
     }
 }
 
@@ -65,17 +147,6 @@ impl fmt::Debug for BotToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("BotToken([redacted])")
     }
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 pub(crate) fn validate_token(token: &str) -> Result<(), Error> {
@@ -99,98 +170,97 @@ pub(crate) fn validate_token(token: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Redacts occurrences of `token` (raw, percent-encoded in upper/lower hex) and any
-/// three-segment Discord bot token shape from `text`.
+/// Redacts occurrences of `token` and any three-segment Discord bot token shape from `text`.
+///
+/// Fails closed to [`REDACTED`] whenever percent-bearing input decodes to text containing
+/// `token` (in any percent-encoded spelling) or a three-segment Discord token shape.
 #[must_use]
 pub fn redact_token(text: &str, token: &str) -> String {
+    if text.contains('%') {
+        let decoded = percent_decode_lossy(text);
+        if (!token.is_empty()
+            && (decoded.contains(token)
+                || decoded.to_ascii_lowercase().contains(&token.to_ascii_lowercase())))
+            || contains_discord_token_shape(&decoded)
+        {
+            return REDACTED.to_owned();
+        }
+    }
+
     let mut out = redact_discord_token_shapes(text);
     if token.is_empty() {
         return out;
     }
 
     out = out.replace(token, REDACTED);
-
-    let encoded_upper = percent_encode_token(token, true);
-    if encoded_upper != token {
-        out = out.replace(&encoded_upper, REDACTED);
+    if out.to_ascii_lowercase().contains(&token.to_ascii_lowercase()) {
+        return REDACTED.to_owned();
     }
-    let encoded_lower = percent_encode_token(token, false);
-    if encoded_lower != token && encoded_lower != encoded_upper {
-        out = out.replace(&encoded_lower, REDACTED);
-    }
-
     out
 }
 
 /// Sanitizes an untrusted peer-supplied Discord error message fail-closed.
 ///
-/// Preserves short, plain printable API error messages (such as `"Unknown Channel"` or
-/// `"You are being rate limited."`), while returning [`WITHHELD_DESCRIPTION`] whenever the
-/// text could disclose credentials (oversized text, control characters, percent-encoding,
-/// URLs, `Authorization` headers, Discord token shapes, or fragments of `token`).
+/// Preserves only recognized harmless Discord REST API descriptions (matched case-insensitively
+/// against a fixed allowlist after verifying length bounds, printable ASCII/UTF-8 without
+/// control characters, no `%` or URLs, no Discord token shapes, and no overlap with `token`).
+/// Every unrecognized or suspicious peer string returns [`WITHHELD_DESCRIPTION`].
 #[must_use]
 pub fn sanitize_peer_message(raw: &str, token: &str) -> String {
-    if raw.len() > 256 || raw.chars().any(char::is_control) {
+    if raw.is_empty() || raw.len() > 256 || raw.chars().any(char::is_control) || raw.contains('%') {
         return WITHHELD_DESCRIPTION.to_owned();
     }
 
-    let decoded = percent_decode_lossy(raw);
-    for candidate in [raw, decoded.as_str()] {
-        let lower = candidate.to_ascii_lowercase();
-        if lower.contains("http://")
-            || lower.contains("https://")
-            || lower.contains("ws://")
-            || lower.contains("wss://")
-            || lower.contains("authorization")
-            || contains_discord_token_shape(candidate)
-            || contains_token_fragment(candidate, token)
-        {
-            return WITHHELD_DESCRIPTION.to_owned();
-        }
-    }
-
-    if raw.contains('%') {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("ws://")
+        || lower.contains("wss://")
+        || lower.contains("authorization")
+        || contains_discord_token_shape(raw)
+        || contains_token_fragment(raw, token)
+    {
         return WITHHELD_DESCRIPTION.to_owned();
     }
 
-    raw.to_owned()
+    if ALLOWED_PEER_MESSAGES.contains(&lower.as_str()) {
+        raw.to_owned()
+    } else {
+        WITHHELD_DESCRIPTION.to_owned()
+    }
 }
 
-/// Sanitizes transport error text returned by custom [`crate::Transport`] implementations.
+/// Sanitizes transport error text returned by [`crate::Transport`] or [`crate::GatewayTransport`]
+/// implementations fail-closed.
 ///
-/// Withholds the message whenever it exceeds length bounds, contains control characters,
-/// URLs, percent-encoding, `Authorization`, Discord token shapes, or fragments of `token`.
+/// Preserves only recognized fixed local transport diagnostics (without credential overlap) and
+/// replaces any other string with `"transport error (details withheld)"`.
 #[must_use]
 pub fn sanitize_transport_message(raw: &str, token: &str) -> String {
-    if raw.is_empty() || raw.len() > 256 || raw.chars().any(char::is_control) {
+    if raw.is_empty() || raw.len() > 256 || raw.chars().any(char::is_control) || raw.contains('%') {
         return "transport error (details withheld)".to_owned();
     }
-    let decoded = percent_decode_lossy(raw);
-    for candidate in [raw, decoded.as_str()] {
-        let lower = candidate.to_ascii_lowercase();
-        if lower.contains("http://")
-            || lower.contains("https://")
-            || lower.contains("ws://")
-            || lower.contains("wss://")
-            || lower.contains("authorization")
-            || contains_token_fragment(candidate, token)
-            || contains_discord_token_shape(candidate)
-        {
-            return "transport error (details withheld)".to_owned();
-        }
-    }
-    if raw.contains('%') {
+    let lower = raw.to_ascii_lowercase();
+    if contains_token_fragment(raw, token) || contains_discord_token_shape(raw) {
         return "transport error (details withheld)".to_owned();
     }
-    raw.to_owned()
+    if ALLOWED_TRANSPORT_MESSAGES.contains(&lower.as_str()) {
+        raw.to_owned()
+    } else {
+        "transport error (details withheld)".to_owned()
+    }
 }
 
 /// Produces a safe diagnostic for an unexpected Discord WebSocket gateway frame.
 ///
-/// Never echoes raw untrusted WebSocket payload text so a hostile or misconfigured gateway
-/// cannot reflect the bot token or inject terminal escape sequences into `discord:setup` output.
+/// Enforces [`MAX_GATEWAY_FRAME_BYTES`] before JSON parsing and never echoes raw untrusted
+/// WebSocket payload text so a hostile or misconfigured gateway cannot reflect the bot token
+/// or inject terminal escape sequences into `discord:setup` output.
 #[must_use]
 pub fn sanitize_gateway_error(raw: &str, _token: &str) -> String {
+    if raw.len() > MAX_GATEWAY_FRAME_BYTES {
+        return "unexpected gateway response (details withheld)".to_owned();
+    }
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw)
         && let Some(op) = value.get("op").and_then(serde_json::Value::as_i64)
     {
@@ -199,28 +269,53 @@ pub fn sanitize_gateway_error(raw: &str, _token: &str) -> String {
     "unexpected gateway response (details withheld)".to_owned()
 }
 
+/// Returns `true` if `raw` contains any raw or percent-encoded `.` or `..` path segment
+/// (splitting on `/` and `\`) in the path portion before URL normalization.
+pub(crate) fn contains_dot_segment(raw: &str) -> bool {
+    let after_scheme = raw.split_once("://").map_or(raw, |(_, rest)| rest);
+    // Strip query and fragment before checking path segments.
+    let before_qf = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
+    // Skip authority (`host[:port]`), inspect only path segments after first `/` or `\`.
+    let Some(path_start) = before_qf.find(['/', '\\']) else {
+        return false;
+    };
+    let path = &before_qf[path_start..];
+    for seg in path.split(['/', '\\']) {
+        if seg == "." || seg == ".." {
+            return true;
+        }
+        if seg.contains('%') {
+            let decoded = percent_decode_lossy(seg);
+            if decoded == "." || decoded == ".." {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn contains_token_fragment(haystack: &str, token: &str) -> bool {
     if token.is_empty() {
         return false;
-    }
-    if haystack.contains(token) {
-        return true;
     }
     let hay_lower = haystack.to_ascii_lowercase();
     let tok_lower = token.to_ascii_lowercase();
     if hay_lower.contains(&tok_lower) {
         return true;
     }
-    // Check dot-separated segments (Discord bot tokens have 3 dot-separated segments)
-    // and sliding 8-byte windows for partial echoes.
+    let hay_compact: String = hay_lower.chars().filter(char::is_ascii_alphanumeric).collect();
+    let tok_compact: String = tok_lower.chars().filter(char::is_ascii_alphanumeric).collect();
+    if tok_compact.len() >= 4 && hay_compact.contains(&tok_compact) {
+        return true;
+    }
     for segment in tok_lower.split('.') {
         if segment.len() >= 6 && hay_lower.contains(segment) {
             return true;
         }
     }
     let bytes = tok_lower.as_bytes();
-    if bytes.len() >= 8 {
-        for window in bytes.windows(8) {
+    if bytes.len() >= 6 {
+        for window in bytes.windows(6) {
             if let Ok(part) = std::str::from_utf8(window)
                 && hay_lower.contains(part)
             {
@@ -252,14 +347,11 @@ fn redact_discord_token_shapes(text: &str) -> String {
             } else {
                 out.push_str(slice);
             }
+        } else if let Some(ch) = text[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
         } else {
-            // Advance one UTF-8 char
-            if let Some(ch) = text[i..].chars().next() {
-                out.push(ch);
-                i += ch.len_utf8();
-            } else {
-                break;
-            }
+            break;
         }
     }
     out
@@ -284,20 +376,6 @@ fn is_discord_token_shape(candidate: &str) -> bool {
             p.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         })
-}
-
-fn percent_encode_token(token: &str, uppercase: bool) -> String {
-    let mut out = String::with_capacity(token.len());
-    for byte in token.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else if uppercase {
-            out.push_str(&format!("%{byte:02X}"));
-        } else {
-            out.push_str(&format!("%{byte:02x}"));
-        }
-    }
-    out
 }
 
 fn percent_decode_lossy(input: &str) -> String {

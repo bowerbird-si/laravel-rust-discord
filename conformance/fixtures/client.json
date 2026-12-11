@@ -224,6 +224,46 @@
             }
         },
         {
+            "id": "client:error:api-code-string",
+            "request": {
+                "method": "POST",
+                "url": "https://discord.com/api/channels/123456789012345678/messages",
+                "headers": {
+                    "authorization": "Bot SYNTHETIC-DISCORD-BOT-TOKEN",
+                    "content-type": "application/json"
+                },
+                "json": {
+                    "content": "a message"
+                }
+            },
+            "outcome": {
+                "ok": false,
+                "exception": "NotificationChannels\\Discord\\Exceptions\\CouldNotSendNotification",
+                "code": 10003,
+                "message": "Discord responded with an API error: 10003: Unknown channel"
+            }
+        },
+        {
+            "id": "client:error:api-code-float",
+            "request": {
+                "method": "POST",
+                "url": "https://discord.com/api/channels/123456789012345678/messages",
+                "headers": {
+                    "authorization": "Bot SYNTHETIC-DISCORD-BOT-TOKEN",
+                    "content-type": "application/json"
+                },
+                "json": {
+                    "content": "a message"
+                }
+            },
+            "outcome": {
+                "ok": false,
+                "exception": "NotificationChannels\\Discord\\Exceptions\\CouldNotSendNotification",
+                "code": 10003,
+                "message": "Discord responded with an API error: 10003: Unknown channel"
+            }
+        },
+        {
             "id": "client:error:api-code-zero-ok",
             "request": {
                 "method": "POST",

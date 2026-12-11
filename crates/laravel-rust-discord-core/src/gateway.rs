@@ -1,5 +1,5 @@
-//! Discord WebSocket gateway endpoint validation, OP 2 Identify payload construction,
-//! OP 10 Hello decoding, and OAuth2 invite URL builder.
+//! Discord WebSocket gateway endpoint validation, Gateway v10 OP 2 Identify payload construction,
+//! OP 10 Hello and OP 0 READY decoding, and OAuth2 invite URL builder.
 //!
 //! PHP: `NotificationChannels\Discord\Commands\SetupCommand`.
 
@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 
 use crate::client::Endpoint;
 use crate::error::Error;
-use crate::secret::{BotToken, sanitize_gateway_error};
+use crate::secret::{BotToken, contains_dot_segment, sanitize_gateway_error};
 use crate::snowflake::Snowflake;
 use crate::{DEFAULT_GATEWAY_URI, MAX_GATEWAY_FRAME_BYTES};
 
@@ -19,8 +19,8 @@ use crate::{DEFAULT_GATEWAY_URI, MAX_GATEWAY_FRAME_BYTES};
 ///
 /// Permits `wss://` to any host, or `ws://` strictly on numeric loopback IP literals
 /// (`127.0.0.0/8` or `::1`) for local mock gateway servers. Rejects userinfo, fragments,
-/// whitespace, control characters, and `..` path segments. [`fmt::Debug`] prints only scheme,
-/// host, and optional port.
+/// whitespace, control characters, and raw or percent-encoded `.`/`..` path segments.
+/// [`fmt::Debug`] prints only scheme, host, and optional port.
 #[derive(Clone, PartialEq, Eq)]
 pub struct GatewayEndpoint {
     uri: String,
@@ -58,8 +58,8 @@ impl GatewayEndpoint {
     /// # Errors
     ///
     /// Returns [`Error::InvalidGatewayEndpoint`] without echoing the URL if the URI is malformed,
-    /// contains whitespace/control characters, userinfo, fragments, `..`, or uses `ws://` outside
-    /// numeric loopback addresses.
+    /// contains whitespace/control characters, userinfo, fragments, raw or percent-encoded
+    /// `.`/`..` path segments, or uses `ws://` outside numeric loopback addresses.
     pub fn parse(raw: &str) -> Result<Self, Error> {
         if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(Error::InvalidGatewayEndpoint(
@@ -74,6 +74,11 @@ impl GatewayEndpoint {
         if scheme_part.is_empty() || rest.is_empty() || rest.starts_with('/') {
             return Err(Error::InvalidGatewayEndpoint("it is not a valid URL"));
         }
+        if contains_dot_segment(raw) {
+            return Err(Error::InvalidGatewayEndpoint(
+                "it must not contain '.' or '..' path segments",
+            ));
+        }
 
         let trimmed = raw.trim_end_matches('/');
         let Ok(url) = Url::parse(trimmed) else {
@@ -84,9 +89,6 @@ impl GatewayEndpoint {
         }
         if url.fragment().is_some() {
             return Err(Error::InvalidGatewayEndpoint("it must not contain a fragment"));
-        }
-        if raw.contains("..") {
-            return Err(Error::InvalidGatewayEndpoint("it must not contain '..' segments"));
         }
         if let Some(query) = url.query()
             && !query
@@ -141,11 +143,12 @@ impl GatewayEndpoint {
 
     /// Validates a gateway URL returned by `GET /gateway` against the configured REST `api_endpoint`.
     ///
-    /// When `api_endpoint` targets Discord's default production domain (`discord.com` /
-    /// `*.discord.com`), the discovered gateway MUST use `wss://` on `discord.gg` or
-    /// `*.discord.gg` so an unexpected peer response cannot exfiltrate the bot token to a
-    /// third-party host. Custom `https://` API endpoints require `wss://`; loopback `http://`
-    /// API endpoints allow `ws://` or `wss://` on numeric loopback only.
+    /// When `api_endpoint` targets Discord's production domains (`discord.com`, `*.discord.com`,
+    /// `discordapp.com`, `*.discordapp.com`, including a single trailing DNS root dot), the
+    /// discovered gateway MUST use `wss://` on `discord.gg` or `*.discord.gg` so an unexpected
+    /// peer response cannot exfiltrate the bot token to a third-party host. Custom `https://` API
+    /// endpoints require `wss://`; loopback `http://` API endpoints allow `ws://` or `wss://` on
+    /// numeric loopback only.
     ///
     /// # Errors
     ///
@@ -166,8 +169,7 @@ impl GatewayEndpoint {
             let allowed_host = matches!(
                 url.host(),
                 Some(Host::Domain(domain))
-                    if domain.eq_ignore_ascii_case("discord.gg")
-                        || domain.to_ascii_lowercase().ends_with(".discord.gg")
+                    if is_discord_gg_domain(domain)
             );
             if !allowed_host {
                 return Err(Error::InvalidGatewayEndpoint(
@@ -202,7 +204,17 @@ impl GatewayEndpoint {
         &self.uri
     }
 
-    /// Returns a safe scheme+host(+port) summary suitable for logs and console warnings.
+    /// Returns the WebSocket URI with `?v=10&encoding=json` appended when no query string is set.
+    #[must_use]
+    pub fn v10_connect_uri(&self) -> String {
+        if self.uri.contains('?') {
+            self.uri.clone()
+        } else {
+            format!("{}/?v=10&encoding=json", self.uri)
+        }
+    }
+
+    /// Returns a safe scheme+host(+port) summary suitable for logs, fakes, and console warnings.
     #[must_use]
     pub fn safe_summary(&self) -> &str {
         &self.safe_summary
@@ -215,6 +227,11 @@ impl GatewayEndpoint {
     }
 }
 
+fn is_discord_gg_domain(domain: &str) -> bool {
+    let normalized = domain.strip_suffix('.').unwrap_or(domain);
+    normalized.eq_ignore_ascii_case("discord.gg") || normalized.to_ascii_lowercase().ends_with(".discord.gg")
+}
+
 /// Result of resolving the Discord gateway URL (`GET /gateway` with fallback to default).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayResolution {
@@ -224,16 +241,17 @@ pub struct GatewayResolution {
     pub used_fallback: bool,
 }
 
-/// Client connection properties sent inside the Discord gateway OP 2 Identify payload.
+/// Client connection properties sent inside the Discord Gateway v10 OP 2 Identify payload.
 ///
-/// PHP: `$properties` in `SetupCommand::handle()`.
+/// Uses Discord Gateway v10 property names (`os`, `browser`, `device`) with `intents: 0`
+/// (no privileged intents required to identify a notification bot).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayIdentifyProperties {
-    /// Operating system name (`$os`, for example `"linux"` or `"Linux"`).
+    /// Operating system name (`os`, for example `"linux"`).
     pub os: String,
-    /// Client library name (`$browser`).
+    /// Client library name (`browser`).
     pub browser: String,
-    /// Client device name (`$device`).
+    /// Client device name (`device`).
     pub device: String,
 }
 
@@ -241,8 +259,8 @@ impl Default for GatewayIdentifyProperties {
     fn default() -> Self {
         Self {
             os: std::env::consts::OS.to_owned(),
-            browser: "laravel-notification-channels-discord".to_owned(),
-            device: "laravel-notification-channels-discord".to_owned(),
+            browser: "laravel-rust-discord".to_owned(),
+            device: "laravel-rust-discord".to_owned(),
         }
     }
 }
@@ -259,9 +277,10 @@ impl GatewayIdentifyProperties {
     }
 }
 
-/// Builds the Discord gateway OP 2 Identify JSON frame in zeroizing memory.
+/// Builds the Discord Gateway v10 OP 2 Identify JSON frame in zeroizing memory.
 ///
-/// PHP: `SetupCommand::handle()` (`op: 2`, `d.token`, `d.properties`).
+/// Emits `op: 2`, `d.token`, `d.intents: 0`, and `d.properties` (`os`, `browser`, `device`)
+/// per Discord's Gateway v10 specification.
 ///
 /// # Errors
 ///
@@ -274,10 +293,11 @@ pub fn build_identify_payload(
         "op": 2,
         "d": {
             "token": token.expose_secret(),
+            "intents": 0,
             "properties": {
-                "$os": properties.os,
-                "$browser": properties.browser,
-                "$device": properties.device,
+                "os": properties.os,
+                "browser": properties.browser,
+                "device": properties.device,
             },
         },
     });
@@ -286,12 +306,10 @@ pub fn build_identify_payload(
         .map_err(|err| Error::Serialization(err.to_string()))
 }
 
-/// Validates a Discord gateway reply text frame, succeeding only on OP 10 (`Hello`).
+/// Validates the initial Discord gateway frame, succeeding only on OP 10 (`Hello`).
 ///
 /// Fails closed if the frame exceeds [`MAX_GATEWAY_FRAME_BYTES`], is not valid JSON, or
 /// does not contain `"op": 10`. Error diagnostics never echo raw untrusted peer text.
-///
-/// PHP: `Arr::get(json_decode($response, true), 'op') === 10` in `SetupCommand::handle()`.
 ///
 /// # Errors
 ///
@@ -308,6 +326,39 @@ pub fn parse_gateway_hello(raw_frame: &str, token: &BotToken) -> Result<(), Erro
         .and_then(|v| v.get("op").and_then(Value::as_i64));
     if op == Some(10) {
         return Ok(());
+    }
+    Err(Error::Gateway(sanitize_gateway_error(
+        raw_frame,
+        token.expose_secret(),
+    )))
+}
+
+/// Validates the post-Identify Discord gateway dispatch frame, succeeding only on OP 0 `READY`.
+///
+/// Fails closed if the frame exceeds [`MAX_GATEWAY_FRAME_BYTES`], is not valid JSON, carries
+/// OP 9 (`Invalid Session`), or is any event other than `"op": 0, "t": "READY"`. Never echoes
+/// raw untrusted peer text.
+///
+/// # Errors
+///
+/// Returns [`Error::Gateway`] unless the frame is a valid OP 0 `READY` dispatch.
+pub fn parse_gateway_ready(raw_frame: &str, token: &BotToken) -> Result<(), Error> {
+    if raw_frame.len() > MAX_GATEWAY_FRAME_BYTES {
+        return Err(Error::Gateway(format!(
+            "gateway frame exceeded the {MAX_GATEWAY_FRAME_BYTES}-byte limit"
+        )));
+    }
+    let parsed = serde_json::from_str::<Value>(raw_frame).ok();
+    let op = parsed.as_ref().and_then(|v| v.get("op")).and_then(Value::as_i64);
+    let event_name = parsed.as_ref().and_then(|v| v.get("t")).and_then(Value::as_str);
+
+    if op == Some(0) && event_name == Some("READY") {
+        return Ok(());
+    }
+    if op == Some(9) {
+        return Err(Error::Gateway(
+            "gateway rejected identify (invalid session, op 9)".to_owned(),
+        ));
     }
     Err(Error::Gateway(sanitize_gateway_error(
         raw_frame,

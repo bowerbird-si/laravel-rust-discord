@@ -29,7 +29,7 @@ command = "conformance/generate.sh"
 outputs = ["conformance/fixtures"]
 
 [fixtures]
-count = 36
+count = 38
 source = "self"
 
 [parity]
@@ -136,6 +136,8 @@ core = true
 tests = [
   "crates/laravel-rust-discord-core/tests/conformance.rs::client_errors_match_php",
   "conformance/fixtures/client.json#client:error:api-code-positive",
+  "conformance/fixtures/client.json#client:error:api-code-string",
+  "conformance/fixtures/client.json#client:error:api-code-float",
   "conformance/fixtures/client.json#client:error:api-code-zero-ok",
 ]
 
@@ -183,7 +185,7 @@ status = "covered"
 core = true
 tests = [
   "crates/laravel-rust-discord/tests/adapter.rs::provider_config_validation_and_redacted_debug",
-  "crates/laravel-rust-discord/tests/adapter.rs::setup_command_covers_missing_token_invite_and_gateway_flows",
+  "crates/laravel-rust-discord/tests/adapter.rs::setup_command_covers_missing_token_invite_and_credential_free_fake_flows",
 ]
 
 # ------------------------------------------------------------------------------
@@ -196,7 +198,7 @@ upstream = "SetupCommand exits non-zero with setup guidance when bot token is mi
 status = "covered"
 core = false
 tests = [
-  "crates/laravel-rust-discord/tests/adapter.rs::setup_command_covers_missing_token_invite_and_gateway_flows",
+  "crates/laravel-rust-discord/tests/adapter.rs::setup_command_covers_missing_token_invite_and_credential_free_fake_flows",
   "conformance/fixtures/setup.json#setup:missing-token",
 ]
 
@@ -206,7 +208,7 @@ upstream = "SetupCommand prompts for server membership, app client ID, OAuth2 bo
 status = "covered"
 core = false
 tests = [
-  "crates/laravel-rust-discord/tests/adapter.rs::setup_command_covers_missing_token_invite_and_gateway_flows",
+  "crates/laravel-rust-discord/tests/adapter.rs::setup_command_covers_missing_token_invite_and_credential_free_fake_flows",
   "conformance/fixtures/setup.json#setup:invite-decline",
 ]
 
@@ -216,7 +218,7 @@ upstream = "SetupCommand::getGateway() (`GET /gateway` with fallback warning to 
 status = "covered"
 core = false
 tests = [
-  "crates/laravel-rust-discord-core/tests/conformance.rs::gateway_discovery_and_identify_match_php",
+  "crates/laravel-rust-discord-core/tests/conformance.rs::gateway_discovery_and_identify_v10_handshake",
   "crates/laravel-rust-discord/tests/adapter.rs::gateway_discovery_over_http_matches_php_fixtures",
   "conformance/fixtures/setup.json#setup:gateway:success",
   "conformance/fixtures/setup.json#setup:gateway:fallback-http-error",
@@ -224,14 +226,24 @@ tests = [
 ]
 
 [[ability]]
-id = "setup.gateway_identify"
-upstream = "SetupCommand connects to WebSocket gateway, sends OP 2 Identify, checks OP 10 Hello, and reports failure otherwise"
-status = "covered"
+id = "setup.get_socket"
+upstream = "SetupCommand::getSocket($gateway) returning a WebSocket\\Client"
+status = "diverged"
 core = false
+reason = "Rust injects a `GatewayTransport` trait (with `WebSocketGatewayTransport` behind the optional `gateway` Cargo feature) instead of a subclassable `getSocket()` factory method on `SetupCommand`."
 tests = [
-  "crates/laravel-rust-discord-core/tests/conformance.rs::gateway_discovery_and_identify_match_php",
-  "crates/laravel-rust-discord/tests/adapter.rs::setup_command_covers_missing_token_invite_and_gateway_flows",
-  "crates/laravel-rust-discord/tests/adapter.rs::setup_command_live_websocket_identify_and_fallback_against_local_servers",
+  "crates/laravel-rust-discord/tests/adapter.rs::setup_command_live_v10_gateway_handshake_and_zero_trace_logging",
+]
+
+[[ability]]
+id = "setup.gateway_identify"
+upstream = "SetupCommand sends legacy OP 2 Identify before reading and treats OP 10 Hello as identification success"
+status = "diverged"
+core = false
+reason = "Discord sends OP 10 Hello before authenticating the token, so PHP's check can report success for a revoked token. Rust implements Discord Gateway v10 (`?v=10&encoding=json`): reads OP 10 Hello first, sends OP 2 Identify with `intents: 0` and `os`/`browser`/`device` properties, and requires OP 0 READY (failing on close code 4004, OP 9 Invalid Session, or timeout)."
+tests = [
+  "crates/laravel-rust-discord-core/tests/conformance.rs::gateway_discovery_and_identify_v10_handshake",
+  "crates/laravel-rust-discord/tests/adapter.rs::setup_command_live_v10_gateway_handshake_and_zero_trace_logging",
   "conformance/fixtures/setup.json#setup:identify:success",
   "conformance/fixtures/setup.json#setup:identify:non-hello-error",
 ]

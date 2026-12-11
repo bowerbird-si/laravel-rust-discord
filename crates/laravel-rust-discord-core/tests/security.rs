@@ -5,8 +5,9 @@
 use laravel_rust_discord_core::{
     BotToken, Client, DiscordMessage, Endpoint, Error, GatewayEndpoint, HttpMethod, HttpRequest,
     HttpResponse, MAX_GATEWAY_FRAME_BYTES, MAX_RESPONSE_BYTES, REDACTED, Snowflake, Transport,
-    TransportError, WITHHELD_DESCRIPTION, build_oauth_authorize_url, decode_response, parse_gateway_hello,
-    redact_token, sanitize_peer_message, sanitize_transport_message,
+    TransportError, WITHHELD_DESCRIPTION, build_oauth_authorize_url, decode_http_error, decode_response,
+    parse_gateway_hello, parse_gateway_ready, redact_token, sanitize_gateway_error, sanitize_peer_message,
+    sanitize_transport_message,
 };
 
 struct RejectAllTransport;
@@ -25,6 +26,8 @@ fn bot_token_redacts_in_debug_and_rejects_injection() {
     assert_eq!(dbg, "BotToken([redacted])");
     assert!(!dbg.contains(raw));
     assert!(!dbg.contains("MTIzNDU2"));
+    assert_eq!(token, BotToken::new(raw).unwrap());
+    assert_ne!(token, BotToken::new("DIFFERENT-TOKEN").unwrap());
 
     for bad in [
         "",
@@ -47,11 +50,12 @@ fn bot_token_redacts_in_debug_and_rejects_injection() {
 }
 
 #[test]
-fn http_request_debug_never_exposes_authorization_or_body() {
+fn http_request_debug_exposes_only_origin_and_omits_private_paths_headers_and_body() {
     let secret = "MTIzNDU2Nzg5MDEyMzQ1Njc4.GhIjKl.MnOpQrStUvWxYz0123456789";
     let req = HttpRequest {
         method: HttpMethod::Post,
-        url: "https://discord.com/api/channels/123456789012345678/messages".to_owned(),
+        url: "https://proxy.example:8443/private-routing-key/api/channels/123456789012345678/messages"
+            .to_owned(),
         headers: vec![
             ("Authorization".to_owned(), format!("Bot {secret}")),
             ("Content-Type".to_owned(), "application/json".to_owned()),
@@ -59,6 +63,11 @@ fn http_request_debug_never_exposes_authorization_or_body() {
         body: br#"{"content":"private payload"}"#.to_vec(),
     };
     let dbg = format!("{req:?}");
+    assert!(dbg.contains("https://proxy.example:8443"));
+    assert!(
+        !dbg.contains("private-routing-key"),
+        "HttpRequest Debug leaked custom base path"
+    );
     assert!(!dbg.contains(secret), "HttpRequest Debug leaked token");
     assert!(!dbg.contains("private payload"), "HttpRequest Debug leaked body");
     assert!(dbg.contains("Authorization"));
@@ -95,7 +104,6 @@ fn snowflake_rejects_path_traversal_and_invalid_values() {
             matches!(Snowflake::parse(bad), Err(Error::InvalidSnowflake(_))),
             "expected InvalidSnowflake for `{bad}`"
         );
-        // Deserialization must also reject invalid snowflakes.
         let json = serde_json::to_string(bad).unwrap();
         assert!(
             serde_json::from_str::<Snowflake>(&json).is_err(),
@@ -126,7 +134,7 @@ async fn client_validates_snowflakes_before_calling_transport() {
 }
 
 #[test]
-fn endpoint_and_gateway_validation_fail_closed() {
+fn endpoint_and_gateway_validation_reject_encoded_dot_segments_and_fqdn_root_dot_bypass() {
     assert!(Endpoint::parse("https://discord.com/api").is_ok());
     assert!(Endpoint::parse("http://127.0.0.1:8080/api").is_ok());
     assert!(Endpoint::parse("http://[::1]:8080/api").is_ok());
@@ -139,6 +147,11 @@ fn endpoint_and_gateway_validation_fail_closed() {
         "https://discord.com/api?foo=bar",
         "https://discord.com/api#frag",
         "https://discord.com/api/../other",
+        "https://example.com/scope/%2e%2e/api",
+        "https://example.com/scope/.%2E/api",
+        "https://example.com/scope/%2e/api",
+        "https://example.com/scope/./api",
+        "https://example.com/scope\\..\\api",
         "ftp://discord.com/api",
         "https://discord.com/api\n",
     ] {
@@ -148,22 +161,59 @@ fn endpoint_and_gateway_validation_fail_closed() {
         );
     }
 
+    for bad_gw in [
+        "wss://gateway.discord.gg/%2e%2e/ws",
+        "wss://gateway.discord.gg/.%2E/ws",
+        "wss://gateway.discord.gg/%2e/ws",
+        "ws://localhost:9000",
+        "ws://gateway.discord.gg",
+    ] {
+        assert!(
+            matches!(
+                GatewayEndpoint::parse(bad_gw),
+                Err(Error::InvalidGatewayEndpoint(_))
+            ),
+            "expected InvalidGatewayEndpoint for `{bad_gw}`"
+        );
+    }
+
     let ep = Endpoint::new();
     assert!(ep.matches_request_url("https://discord.com/api/channels/123456789012345678/messages"));
     assert!(ep.matches_request_url("https://discord.com/api/users/@me/channels"));
     assert!(ep.matches_request_url("https://discord.com/api/gateway"));
+    assert!(!ep.matches_request_url("https://discord.com/api/%2e%2e/api/gateway"));
     assert!(!ep.matches_request_url("https://discord.com/api/channels/evil/messages"));
     assert!(!ep.matches_request_url("https://discord.com/api/guilds/123"));
     assert!(!ep.matches_request_url("https://evil.example/api/gateway"));
     assert!(!ep.matches_request_url("https://discord.com/api2/gateway"));
 
-    // Discovered gateway must stay on *.discord.gg when API endpoint is discord.com
-    assert!(GatewayEndpoint::parse_discovered("wss://gateway.discord.gg", &ep).is_ok());
-    assert!(GatewayEndpoint::parse_discovered("wss://gateway-us-east1.discord.gg", &ep).is_ok());
-    assert!(GatewayEndpoint::parse_discovered("wss://evil.example", &ep).is_err());
-    assert!(GatewayEndpoint::parse_discovered("ws://127.0.0.1:9000", &ep).is_err());
+    // FQDN trailing DNS root dot on current and legacy Discord domains must still enforce *.discord.gg
+    for fqdn in [
+        "https://discord.com/api",
+        "https://discord.com./api",
+        "https://ptb.discord.com./api",
+        "https://discordapp.com/api",
+        "https://discordapp.com./api",
+        "https://canary.discordapp.com./api",
+    ] {
+        let discord_ep = Endpoint::parse(fqdn).unwrap();
+        assert!(
+            discord_ep.is_default_discord_host(),
+            "{fqdn} must be classified as a Discord host"
+        );
+        assert!(GatewayEndpoint::parse_discovered("wss://gateway.discord.gg", &discord_ep).is_ok());
+        assert!(GatewayEndpoint::parse_discovered("wss://gateway-us-east1.discord.gg", &discord_ep).is_ok());
+        assert!(
+            GatewayEndpoint::parse_discovered("wss://evil.example", &discord_ep).is_err(),
+            "{fqdn} must reject third-party gateway"
+        );
+        assert!(
+            GatewayEndpoint::parse_discovered("ws://127.0.0.1:9000", &discord_ep).is_err(),
+            "{fqdn} must reject loopback ws gateway"
+        );
+    }
 
-    // Loopback API endpoint allows loopback ws:// gateway for local mock tests
+    // Loopback API endpoint allows loopback ws:// gateway only
     let local_ep = Endpoint::parse("http://127.0.0.1:8080/api").unwrap();
     assert!(GatewayEndpoint::parse_discovered("ws://127.0.0.1:9000", &local_ep).is_ok());
     assert!(GatewayEndpoint::parse_discovered("ws://localhost:9000", &local_ep).is_err());
@@ -171,16 +221,25 @@ fn endpoint_and_gateway_validation_fail_closed() {
 }
 
 #[test]
-fn peer_redaction_redirects_and_size_bounds_fail_closed() {
+fn redaction_size_bounds_and_malformed_codes_fail_closed() {
     let token = "MTIzNDU2Nzg5MDEyMzQ1Njc4.GhIjKl.MnOpQrStUvWxYz0123456789";
 
+    // Allowlisted harmless Discord messages pass; unrecognized or split-fragment messages withhold
     assert_eq!(sanitize_peer_message("Unknown Channel", token), "Unknown Channel");
+    assert_eq!(
+        sanitize_peer_message("401: Unauthorized", token),
+        "401: Unauthorized"
+    );
+    assert_eq!(
+        sanitize_peer_message("You are being rate limited.", token),
+        "You are being rate limited."
+    );
     assert_eq!(
         sanitize_peer_message(&format!("bad token {token}"), token),
         WITHHELD_DESCRIPTION
     );
     assert_eq!(
-        sanitize_peer_message("reflected MTIzNDU2Nzg5MDEyMzQ1Njc4", token),
+        sanitize_peer_message("MT Iz ND U2 Nz g5 MD Ey Mz Q1 Nj c4", token),
         WITHHELD_DESCRIPTION
     );
     assert_eq!(
@@ -192,16 +251,42 @@ fn peer_redaction_redirects_and_size_bounds_fail_closed() {
         WITHHELD_DESCRIPTION
     );
     assert_eq!(
-        sanitize_peer_message("see https://evil.example/leak", token),
+        sanitize_peer_message("arbitrary unrecognized peer text", token),
         WITHHELD_DESCRIPTION
     );
+
+    // redact_token catches alternative percent-encoded spellings
     assert_eq!(
         redact_token(&format!("Authorization: Bot {token}"), token),
         format!("Authorization: Bot {REDACTED}")
     );
     assert_eq!(
+        redact_token(
+            "%4D%54%49zNDU2Nzg5MDEyMzQ1Njc4.GhIjKl.MnOpQrStUvWxYz0123456789",
+            token
+        ),
+        REDACTED
+    );
+    assert_eq!(
+        redact_token(
+            "%6dtizndu2nzg5mdeymzq1njc4.ghijkl.mnopqrstuvwxyz0123456789",
+            token
+        ),
+        REDACTED
+    );
+
+    // sanitize_transport_message withholds arbitrary strings
+    assert_eq!(
         sanitize_transport_message(&format!("failed with {token}"), token),
         "transport error (details withheld)"
+    );
+    assert_eq!(
+        sanitize_transport_message("unexpected custom peer detail", token),
+        "transport error (details withheld)"
+    );
+    assert_eq!(
+        sanitize_transport_message("request timed out", token),
+        "request timed out"
     );
 
     // 3xx redirect rejection
@@ -215,9 +300,9 @@ fn peer_redaction_redirects_and_size_bounds_fail_closed() {
         Err(Error::Communication(_))
     ));
 
-    // Oversized HTTP response
+    // Oversized HTTP response rejected by both decode_response and direct decode_http_error
     let huge = HttpResponse {
-        status: 200,
+        status: 500,
         headers: Vec::new(),
         body: vec![b' '; MAX_RESPONSE_BYTES + 1],
     };
@@ -225,30 +310,62 @@ fn peer_redaction_redirects_and_size_bounds_fail_closed() {
         decode_response(&huge, token),
         Err(Error::ResponseTooLarge { limit }) if limit == MAX_RESPONSE_BYTES
     ));
-
-    // Non-JSON 200 rejected
-    let non_json = HttpResponse {
-        status: 200,
-        headers: Vec::new(),
-        body: b"<html>not json</html>".to_vec(),
-    };
+    let direct_http = decode_http_error(&huge, token);
     assert!(matches!(
-        decode_response(&non_json, token),
-        Err(Error::InvalidResponse(_))
+        direct_http,
+        Error::Http {
+            status: 500,
+            message: None,
+            api_code: None,
+            ..
+        }
     ));
 
-    // Gateway frame sanitization and size cap
+    // Oversized gateway frame rejected by direct sanitize_gateway_error, parse_gateway_hello, and parse_gateway_ready
+    let huge_gw = format!(
+        r#"{{"op":4004,"d":"{}"}}"#,
+        "x".repeat(MAX_GATEWAY_FRAME_BYTES + 1)
+    );
+    assert_eq!(
+        sanitize_gateway_error(&huge_gw, token),
+        "unexpected gateway response (details withheld)"
+    );
     let bot = BotToken::new(token).unwrap();
+    assert!(matches!(
+        parse_gateway_hello(&huge_gw, &bot),
+        Err(Error::Gateway(_))
+    ));
+    assert!(matches!(
+        parse_gateway_ready(&huge_gw, &bot),
+        Err(Error::Gateway(_))
+    ));
+
+    // Gateway error redacts reflected token and escape codes
     let reflected_gw = format!(r#"{{"op":4004,"d":"echo {token} \u001b[31m"}}"#);
-    let gw_err = parse_gateway_hello(&reflected_gw, &bot).unwrap_err();
+    let gw_err = parse_gateway_ready(&reflected_gw, &bot).unwrap_err();
     let gw_text = gw_err.to_string();
     assert!(!gw_text.contains(token));
     assert!(!gw_text.contains('\x1b'));
     assert!(gw_text.contains("4004"));
 
-    let oversized_gw = "x".repeat(MAX_GATEWAY_FRAME_BYTES + 1);
-    assert!(matches!(
-        parse_gateway_hello(&oversized_gw, &bot),
-        Err(Error::Gateway(_))
-    ));
+    // Malformed / out-of-range `code` on 2xx responses must fail closed with InvalidResponse
+    for bad_code_body in [
+        r#"{"code":18446744073709551615,"message":"overflow"}"#,
+        r#"{"code":9223372036854775808,"message":"overflow"}"#,
+        r#"{"code":-1,"message":"negative"}"#,
+        r#"{"code":1.5,"message":"fractional"}"#,
+        r#"{"code":"not-a-number","message":"string"}"#,
+        r#"{"code":true,"message":"bool"}"#,
+        r#"{"code":{},"message":"obj"}"#,
+    ] {
+        let resp = HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: bad_code_body.as_bytes().to_vec(),
+        };
+        assert!(
+            matches!(decode_response(&resp, token), Err(Error::InvalidResponse(_))),
+            "2xx with malformed code `{bad_code_body}` must return InvalidResponse"
+        );
+    }
 }

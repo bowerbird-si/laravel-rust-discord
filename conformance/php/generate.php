@@ -530,6 +530,31 @@ $clientCases[] = [
     'outcome' => $res,
 ];
 
+// 2.10b HTTP 200 API error with numeric string code ("10003")
+$m = makeMockDiscord([
+    new Response(200, ['Content-Type' => 'application/json'], json_encode([
+        'code' => '10003',
+        'message' => 'Unknown channel',
+    ], JSON_THROW_ON_ERROR)),
+]);
+$res = captureOutcome(fn () => $m['discord']->send(SYNTHETIC_CHANNEL_ID, ['content' => 'a message']));
+$clientCases[] = [
+    'id' => 'client:error:api-code-string',
+    'request' => normalizeTransaction($m['history'][0]),
+    'outcome' => $res,
+];
+
+// 2.10c HTTP 200 API error with integral float code (10003.0)
+$m = makeMockDiscord([
+    new Response(200, ['Content-Type' => 'application/json'], '{"code":10003.0,"message":"Unknown channel"}'),
+]);
+$res = captureOutcome(fn () => $m['discord']->send(SYNTHETIC_CHANNEL_ID, ['content' => 'a message']));
+$clientCases[] = [
+    'id' => 'client:error:api-code-float',
+    'request' => normalizeTransaction($m['history'][0]),
+    'outcome' => $res,
+];
+
 // 2.11 HTTP 200 with code == 0 is NOT an API error
 $m = makeMockDiscord([
     new Response(200, ['Content-Type' => 'application/json'], json_encode([

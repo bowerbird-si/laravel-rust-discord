@@ -21,7 +21,15 @@ pub struct SetupCommand;
 #[command]
 impl SetupCommand {
     async fn handle(self, console: &mut Console, discord: Inject<Discord>) -> laravel::Result<u8> {
-        if !discord.has_token() {
+        let is_faked = match discord.is_faked() {
+            Ok(flag) => flag,
+            Err(err) => {
+                console.error(format!("Discord testing fake error: {err}"));
+                return Ok(1);
+            }
+        };
+
+        if !discord.has_token() && !is_faked {
             console.error("You must set your Discord bot token (`DISCORD_BOT_TOKEN`) in your environment.");
             console.error(
                 "View the README for more info: https://github.com/bowerbird-si/laravel-rust-discord#installation-and-configuration",

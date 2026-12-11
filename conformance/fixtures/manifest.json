@@ -10,7 +10,7 @@
         "laravel-notification-channels/discord": "1.8.0",
         "textalk/websocket": "1.6.3"
     },
-    "cases": 36,
+    "cases": 38,
     "files": [
         "message.json",
         "client.json",

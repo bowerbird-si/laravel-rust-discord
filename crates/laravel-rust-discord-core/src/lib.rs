@@ -10,7 +10,7 @@
 //! - [`Endpoint`] and [`GatewayEndpoint`]: validated REST API and WebSocket gateway endpoints;
 //! - [`Client`]: framework-free async client over [`Transport`] and [`GatewayTransport`] for
 //!   sending messages, resolving DM channels (`get_private_channel`), discovering the gateway,
-//!   and performing the one-time OP 2 Identify / OP 10 Hello gateway handshake.
+//!   and performing the Discord Gateway v10 `Hello -> Identify -> READY` handshake.
 //!
 //! ```
 //! use laravel_rust_discord_core::DiscordMessage;
@@ -46,7 +46,7 @@ pub use client::{
 pub use error::Error;
 pub use gateway::{
     GatewayEndpoint, GatewayIdentifyProperties, GatewayResolution, build_identify_payload,
-    build_oauth_authorize_url, parse_gateway_hello,
+    build_oauth_authorize_url, parse_gateway_hello, parse_gateway_ready,
 };
 pub use message::DiscordMessage;
 pub use secret::{
@@ -54,7 +54,9 @@ pub use secret::{
     sanitize_transport_message,
 };
 pub use snowflake::Snowflake;
-pub use transport::{GatewayTransport, HttpMethod, HttpRequest, HttpResponse, Transport, TransportError};
+pub use transport::{
+    GatewayExchange, GatewayTransport, HttpMethod, HttpRequest, HttpResponse, Transport, TransportError,
+};
 
 /// Default Discord REST API base URI.
 ///

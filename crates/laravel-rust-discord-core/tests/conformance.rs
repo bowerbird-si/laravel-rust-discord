@@ -5,13 +5,15 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use laravel_rust_discord_core::{
-    BotToken, Client, DiscordMessage, Error, GatewayEndpoint, GatewayIdentifyProperties, GatewayTransport,
-    HttpMethod, HttpRequest, HttpResponse, Transport, TransportError, build_identify_payload,
+    BotToken, Client, DiscordMessage, Error, GatewayEndpoint, GatewayExchange, GatewayIdentifyProperties,
+    GatewayTransport, HttpMethod, HttpRequest, HttpResponse, Transport, TransportError,
+    build_identify_payload,
 };
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 const SYNTHETIC_TOKEN: &str = "SYNTHETIC-DISCORD-BOT-TOKEN";
 
@@ -54,10 +56,14 @@ impl MockTransport {
     }
 }
 
-impl Transport for MockTransport {
+#[derive(Clone)]
+struct SharedMock(Arc<MockTransport>);
+
+impl Transport for SharedMock {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
-        self.requests.lock().unwrap().push(request);
-        self.responses
+        self.0.requests.lock().unwrap().push(request);
+        self.0
+            .responses
             .lock()
             .unwrap()
             .pop_front()
@@ -66,30 +72,40 @@ impl Transport for MockTransport {
 }
 
 struct MockGatewayTransport {
-    reply: Result<String, TransportError>,
+    result: Result<GatewayExchange, TransportError>,
     sent: Mutex<Vec<(String, String)>>,
 }
 
 impl MockGatewayTransport {
-    fn ok(reply: impl Into<String>) -> Self {
+    fn handshake(hello: impl Into<String>, response: Option<String>) -> Self {
         Self {
-            reply: Ok(reply.into()),
+            result: Ok(GatewayExchange {
+                hello_frame: hello.into(),
+                response_frame: response,
+            }),
+            sent: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn close(code: u16) -> Self {
+        Self {
+            result: Err(TransportError::GatewayClose { code: Some(code) }),
             sent: Mutex::new(Vec::new()),
         }
     }
 }
 
 impl GatewayTransport for MockGatewayTransport {
-    async fn exchange(
+    async fn identify_handshake(
         &self,
         endpoint: &GatewayEndpoint,
-        outbound_text: String,
-    ) -> Result<String, TransportError> {
+        identify_text: Zeroizing<String>,
+    ) -> Result<GatewayExchange, TransportError> {
         self.sent
             .lock()
             .unwrap()
-            .push((endpoint.as_str().to_owned(), outbound_text));
-        self.reply.clone()
+            .push((endpoint.as_str().to_owned(), (*identify_text).clone()));
+        self.result.clone()
     }
 }
 
@@ -260,16 +276,7 @@ fn messages_match_php() {
 async fn client_send_and_private_channel_match_php() {
     let cases = load_fixture("client.json");
     let token = BotToken::new(SYNTHETIC_TOKEN).unwrap();
-    // Use Arc-backed mock transport so we can inspect captured requests after Client consumes it.
-    #[derive(Clone)]
-    struct SharedMock(std::sync::Arc<MockTransport>);
-    impl Transport for SharedMock {
-        async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
-            self.0.send(request).await
-        }
-    }
 
-    // 1) client:send:basic + 2) leading-zero + 3) embed-and-components
     for (case_id, channel_id, msg) in [
         (
             "client:send:basic",
@@ -298,7 +305,7 @@ async fn client_send_and_private_channel_match_php() {
         ),
     ] {
         let fixture = find_case(&cases, case_id);
-        let mock = std::sync::Arc::new(MockTransport::new(vec![Ok(HttpResponse {
+        let mock = Arc::new(MockTransport::new(vec![Ok(HttpResponse {
             status: 200,
             headers: vec![("content-type".to_owned(), "application/json".to_owned())],
             body: serde_json::to_vec(&fixture["outcome"]["result"]).unwrap(),
@@ -314,11 +321,11 @@ async fn client_send_and_private_channel_match_php() {
         assert_request_matches_fixture(case_id, &reqs[0], &fixture["request"]);
     }
 
-    // 4) client:private-channel:create
+    // client:private-channel:create
     {
         let case_id = "client:private-channel:create";
         let fixture = find_case(&cases, case_id);
-        let mock = std::sync::Arc::new(MockTransport::new(vec![Ok(HttpResponse {
+        let mock = Arc::new(MockTransport::new(vec![Ok(HttpResponse {
             status: 200,
             headers: vec![("content-type".to_owned(), "application/json".to_owned())],
             body: serde_json::to_vec(&json!({
@@ -327,7 +334,7 @@ async fn client_send_and_private_channel_match_php() {
             }))
             .unwrap(),
         })]));
-        let client = Client::new(SharedMock(mock.clone()), Some(token.clone()));
+        let client = Client::new(SharedMock(mock.clone()), Some(token));
         let dm_channel = client
             .get_private_channel("987654321098765432")
             .await
@@ -345,14 +352,6 @@ async fn client_send_and_private_channel_match_php() {
 
 #[tokio::test]
 async fn client_errors_match_php() {
-    #[derive(Clone)]
-    struct SharedMock(std::sync::Arc<MockTransport>);
-    impl Transport for SharedMock {
-        async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
-            self.0.send(request).await
-        }
-    }
-
     let cases = load_fixture("client.json");
     let token = BotToken::new(SYNTHETIC_TOKEN).unwrap();
 
@@ -411,7 +410,7 @@ async fn client_errors_match_php() {
 
     for (case_id, response, expected_retry_after) in http_error_cases {
         let fixture = find_case(&cases, case_id);
-        let mock = std::sync::Arc::new(MockTransport::new(vec![Ok(response)]));
+        let mock = Arc::new(MockTransport::new(vec![Ok(response)]));
         let client = Client::new(SharedMock(mock.clone()), Some(token.clone()));
         let err = client
             .send("123456789012345678", &DiscordMessage::create("a message"))
@@ -436,14 +435,26 @@ async fn client_errors_match_php() {
         assert_request_matches_fixture(case_id, &reqs[0], &fixture["request"]);
     }
 
-    // API error (2xx with code > 0)
-    {
-        let case_id = "client:error:api-code-positive";
+    // API errors (2xx with positive integer, numeric string, or integral float code)
+    for (case_id, raw_body) in [
+        (
+            "client:error:api-code-positive",
+            br#"{"code":10003,"message":"Unknown channel"}"#.as_slice(),
+        ),
+        (
+            "client:error:api-code-string",
+            br#"{"code":"10003","message":"Unknown channel"}"#.as_slice(),
+        ),
+        (
+            "client:error:api-code-float",
+            br#"{"code":10003.0,"message":"Unknown channel"}"#.as_slice(),
+        ),
+    ] {
         let fixture = find_case(&cases, case_id);
-        let mock = std::sync::Arc::new(MockTransport::new(vec![Ok(HttpResponse {
+        let mock = Arc::new(MockTransport::new(vec![Ok(HttpResponse {
             status: 200,
             headers: vec![("content-type".to_owned(), "application/json".to_owned())],
-            body: br#"{"code":10003,"message":"Unknown channel"}"#.to_vec(),
+            body: raw_body.to_vec(),
         })]));
         let client = Client::new(SharedMock(mock.clone()), Some(token.clone()));
         let err = client
@@ -460,18 +471,20 @@ async fn client_errors_match_php() {
             fixture["outcome"]["message"].as_str().unwrap(),
             "case `{case_id}` message"
         );
+        let reqs = mock.take_requests();
+        assert_request_matches_fixture(case_id, &reqs[0], &fixture["request"]);
     }
 
     // API code == 0 is OK
     {
         let case_id = "client:error:api-code-zero-ok";
         let fixture = find_case(&cases, case_id);
-        let mock = std::sync::Arc::new(MockTransport::new(vec![Ok(HttpResponse {
+        let mock = Arc::new(MockTransport::new(vec![Ok(HttpResponse {
             status: 200,
             headers: vec![("content-type".to_owned(), "application/json".to_owned())],
             body: br#"{"id":"100000000000000001","code":0}"#.to_vec(),
         })]));
-        let client = Client::new(SharedMock(mock.clone()), Some(token.clone()));
+        let client = Client::new(SharedMock(mock), Some(token.clone()));
         let res = client
             .send("123456789012345678", &DiscordMessage::create("a message"))
             .await
@@ -480,18 +493,20 @@ async fn client_errors_match_php() {
     }
 
     // Communication errors
-    for (case_id, transport_err) in [
+    for (case_id, transport_err, expected_display) in [
         (
             "client:error:communication-connect",
             TransportError::Connect("Connection refused".to_owned()),
+            "Communication with Discord failed: Connection refused",
         ),
         (
             "client:error:communication-unexpected",
             TransportError::Connect("Unexpected transport failure".to_owned()),
+            "Communication with Discord failed: Unexpected transport failure",
         ),
     ] {
         let fixture = find_case(&cases, case_id);
-        let mock = std::sync::Arc::new(MockTransport::new(vec![Err(transport_err)]));
+        let mock = Arc::new(MockTransport::new(vec![Err(transport_err)]));
         let client = Client::new(SharedMock(mock.clone()), Some(token.clone()));
         let err = client
             .send("123456789012345678", &DiscordMessage::create("a message"))
@@ -501,25 +516,14 @@ async fn client_errors_match_php() {
             matches!(err, Error::Communication(_)),
             "case `{case_id}` expected Error::Communication, got {err:?}"
         );
-        assert!(
-            err.to_string().starts_with("Communication with Discord failed:"),
-            "case `{case_id}` unexpected display: {err}"
-        );
+        assert_eq!(err.to_string(), expected_display, "case `{case_id}` display");
         let reqs = mock.take_requests();
         assert_request_matches_fixture(case_id, &reqs[0], &fixture["request"]);
     }
 }
 
 #[tokio::test]
-async fn gateway_discovery_and_identify_match_php() {
-    #[derive(Clone)]
-    struct SharedMock(std::sync::Arc<MockTransport>);
-    impl Transport for SharedMock {
-        async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
-            self.0.send(request).await
-        }
-    }
-
+async fn gateway_discovery_and_identify_v10_handshake() {
     let cases = load_fixture("setup.json");
     let token = BotToken::new(SYNTHETIC_TOKEN).unwrap();
 
@@ -527,7 +531,7 @@ async fn gateway_discovery_and_identify_match_php() {
     {
         let case_id = "setup:gateway:success";
         let fixture = find_case(&cases, case_id);
-        let mock = std::sync::Arc::new(MockTransport::new(vec![Ok(HttpResponse {
+        let mock = Arc::new(MockTransport::new(vec![Ok(HttpResponse {
             status: 200,
             headers: vec![("content-type".to_owned(), "application/json".to_owned())],
             body: br#"{"url":"wss://test-gateway.discord.gg"}"#.to_vec(),
@@ -549,12 +553,12 @@ async fn gateway_discovery_and_identify_match_php() {
     {
         let case_id = "setup:gateway:fallback-http-error";
         let fixture = find_case(&cases, case_id);
-        let mock = std::sync::Arc::new(MockTransport::new(vec![Ok(HttpResponse {
+        let mock = Arc::new(MockTransport::new(vec![Ok(HttpResponse {
             status: 404,
             headers: vec![("content-type".to_owned(), "application/json".to_owned())],
             body: br#"{"message":"Not found"}"#.to_vec(),
         })]));
-        let client = Client::new(SharedMock(mock.clone()), Some(token.clone()));
+        let client = Client::new(SharedMock(mock), Some(token.clone()));
         let resolution = client.get_gateway_or_default().await;
         assert!(resolution.used_fallback, "case `{case_id}` must fallback");
         assert_eq!(
@@ -568,12 +572,12 @@ async fn gateway_discovery_and_identify_match_php() {
     {
         let case_id = "setup:gateway:fallback-missing-url";
         let fixture = find_case(&cases, case_id);
-        let mock = std::sync::Arc::new(MockTransport::new(vec![Ok(HttpResponse {
+        let mock = Arc::new(MockTransport::new(vec![Ok(HttpResponse {
             status: 200,
             headers: vec![("content-type".to_owned(), "application/json".to_owned())],
             body: b"{}".to_vec(),
         })]));
-        let client = Client::new(SharedMock(mock.clone()), Some(token.clone()));
+        let client = Client::new(SharedMock(mock), Some(token.clone()));
         let resolution = client.get_gateway_or_default().await;
         assert!(resolution.used_fallback, "case `{case_id}` must fallback");
         assert_eq!(
@@ -583,60 +587,90 @@ async fn gateway_discovery_and_identify_match_php() {
         );
     }
 
-    // 4) setup:identify:success (OP 2 Identify payload exact parity + OP 10 Hello)
+    // 4) Gateway v10 Hello -> Identify (intents: 0, os/browser/device) -> READY
     {
-        let case_id = "setup:identify:success";
-        let fixture = find_case(&cases, case_id);
-        let props = GatewayIdentifyProperties::new(
-            "Linux",
-            "laravel-notification-channels-discord",
-            "laravel-notification-channels-discord",
-        );
+        let props = GatewayIdentifyProperties::new("linux", "laravel-rust-discord", "laravel-rust-discord");
         let payload_str = build_identify_payload(&token, &props).unwrap();
         let payload_json: Value = serde_json::from_str(&payload_str).unwrap();
         assert_eq!(
-            payload_json, fixture["sent_payload"],
-            "case `{case_id}` OP 2 Identify JSON mismatch"
+            payload_json,
+            json!({
+                "op": 2,
+                "d": {
+                    "token": SYNTHETIC_TOKEN,
+                    "intents": 0,
+                    "properties": {
+                        "os": "linux",
+                        "browser": "laravel-rust-discord",
+                        "device": "laravel-rust-discord"
+                    }
+                }
+            })
         );
 
-        let mock_http = std::sync::Arc::new(MockTransport::new(vec![Ok(HttpResponse {
+        let mock_http = Arc::new(MockTransport::new(vec![Ok(HttpResponse {
             status: 200,
             headers: vec![("content-type".to_owned(), "application/json".to_owned())],
             body: br#"{"url":"wss://gateway.discord.gg"}"#.to_vec(),
         })]));
         let client = Client::new(SharedMock(mock_http), Some(token.clone()));
-        let mock_ws = MockGatewayTransport::ok(r#"{"op":10,"d":{"heartbeat_interval":41250}}"#);
+        let mock_ws = MockGatewayTransport::handshake(
+            r#"{"op":10,"d":{"heartbeat_interval":41250}}"#,
+            Some(r#"{"op":0,"t":"READY","s":1,"d":{"v":10}}"#.to_owned()),
+        );
         let res = client.identify_gateway(&mock_ws, &props).await.unwrap();
-        assert_eq!(res.endpoint.as_str(), fixture["gateway_url"].as_str().unwrap());
+        assert_eq!(res.endpoint.as_str(), "wss://gateway.discord.gg");
         let sent = mock_ws.sent.lock().unwrap();
         assert_eq!(sent.len(), 1);
         let sent_json: Value = serde_json::from_str(&sent[0].1).unwrap();
-        assert_eq!(sent_json, fixture["sent_payload"]);
+        assert_eq!(sent_json, payload_json);
     }
 
-    // 5) setup:identify:non-hello-error (OP 4004 rejected)
+    // 5) Hello followed by authentication close (4004) fails
     {
-        let case_id = "setup:identify:non-hello-error";
-        let fixture = find_case(&cases, case_id);
-        let props = GatewayIdentifyProperties::new(
-            "Linux",
-            "laravel-notification-channels-discord",
-            "laravel-notification-channels-discord",
+        let props = GatewayIdentifyProperties::default();
+        let mock_http = Arc::new(MockTransport::new(vec![Ok(HttpResponse {
+            status: 200,
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: br#"{"url":"wss://gateway.discord.gg"}"#.to_vec(),
+        })]));
+        let client = Client::new(SharedMock(mock_http), Some(token.clone()));
+        let mock_ws = MockGatewayTransport::close(4004);
+        let err = client.identify_gateway(&mock_ws, &props).await.unwrap_err();
+        assert!(matches!(&err, Error::Gateway(msg) if msg.contains("4004")));
+    }
+
+    // 6) Hello followed by Invalid Session (OP 9) fails
+    {
+        let props = GatewayIdentifyProperties::default();
+        let mock_http = Arc::new(MockTransport::new(vec![Ok(HttpResponse {
+            status: 200,
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: br#"{"url":"wss://gateway.discord.gg"}"#.to_vec(),
+        })]));
+        let client = Client::new(SharedMock(mock_http), Some(token.clone()));
+        let mock_ws = MockGatewayTransport::handshake(
+            r#"{"op":10,"d":{"heartbeat_interval":41250}}"#,
+            Some(r#"{"op":9,"d":false}"#.to_owned()),
         );
-        let mock_http = std::sync::Arc::new(MockTransport::new(vec![Ok(HttpResponse {
+        let err = client.identify_gateway(&mock_ws, &props).await.unwrap_err();
+        assert!(matches!(&err, Error::Gateway(msg) if msg.contains("op 9")));
+    }
+
+    // 7) Hello-only without READY fails (revoked token cannot pass on Hello)
+    {
+        let props = GatewayIdentifyProperties::default();
+        let mock_http = Arc::new(MockTransport::new(vec![Ok(HttpResponse {
             status: 200,
             headers: vec![("content-type".to_owned(), "application/json".to_owned())],
             body: br#"{"url":"wss://gateway.discord.gg"}"#.to_vec(),
         })]));
         let client = Client::new(SharedMock(mock_http), Some(token));
-        let mock_ws = MockGatewayTransport::ok(r#"{"op":4004}"#);
-        let err = client.identify_gateway(&mock_ws, &props).await.unwrap_err();
-        assert!(
-            matches!(&err, Error::Gateway(msg) if msg.contains("4004")),
-            "case `{case_id}` expected Error::Gateway(4004), got {err:?}"
+        let mock_ws = MockGatewayTransport::handshake(
+            r#"{"op":10,"d":{"heartbeat_interval":41250}}"#,
+            Some(r#"{"op":10,"d":{"heartbeat_interval":41250}}"#.to_owned()),
         );
-        let sent = mock_ws.sent.lock().unwrap();
-        let sent_json: Value = serde_json::from_str(&sent[0].1).unwrap();
-        assert_eq!(sent_json, fixture["sent_payload"]);
+        let err = client.identify_gateway(&mock_ws, &props).await.unwrap_err();
+        assert!(matches!(err, Error::Gateway(_)));
     }
 }

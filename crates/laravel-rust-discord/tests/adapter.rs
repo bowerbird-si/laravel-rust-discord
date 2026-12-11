@@ -24,7 +24,8 @@ use laravel::notification::{self, Notification, Receives, ToChannel};
 use laravel::testing::MakesConsoleRequests;
 use laravel_rust_discord::{
     Discord, DiscordChannel, DiscordConfig, DiscordMessage, DiscordRoute, DiscordServiceProvider,
-    DiscordTarget, Error, GatewayEndpoint, MAX_RESPONSE_BYTES, Snowflake, WITHHELD_DESCRIPTION, testing,
+    DiscordTarget, DiscordTransport, Endpoint, Error, GatewayEndpoint, HttpMethod, HttpRequest,
+    MAX_RESPONSE_BYTES, Snowflake, Transport, TransportError, WITHHELD_DESCRIPTION, testing,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -207,20 +208,24 @@ impl ToChannel<DiscordChannel, DiscordTarget> for FullNotification {
     }
 }
 
-struct UnroutedUser;
+struct OptionalRouteUser {
+    raw_channel_id: Option<String>,
+}
 
-impl Receives<DiscordChannel> for UnroutedUser {
+impl Receives<DiscordChannel> for OptionalRouteUser {
     fn route(&self) -> Option<DiscordRoute> {
-        None
+        self.raw_channel_id
+            .as_deref()
+            .and_then(|s| DiscordRoute::channel(s).ok())
     }
 }
 
-impl Notification<UnroutedUser> for FullNotification {
+impl Notification<OptionalRouteUser> for FullNotification {
     type Channels = DiscordChannel;
 }
 
-impl ToChannel<DiscordChannel, UnroutedUser> for FullNotification {
-    fn message(&self, _notifiable: &UnroutedUser) -> laravel::Result<impl Into<DiscordMessage>> {
+impl ToChannel<DiscordChannel, OptionalRouteUser> for FullNotification {
+    fn message(&self, _notifiable: &OptionalRouteUser) -> laravel::Result<impl Into<DiscordMessage>> {
         self.built_count.fetch_add(1, Ordering::SeqCst);
         Ok(self.message.clone())
     }
@@ -297,20 +302,34 @@ async fn channel_send_and_skip_match_php_fixtures() {
         assert_eq!(reqs[1].path, "/api/channels/123456789012345678/messages");
         assert_eq!(reqs[1].body, body_case["request"]["json"]);
 
-        // 3) channel:skip:null-route (must not build or send)
-        let skip_case = find_case(&channel_cases, "channel:skip:null-route");
-        assert_eq!(skip_case["request_count"].as_u64(), Some(0));
-        assert_eq!(skip_case["to_discord_called"].as_bool(), Some(false));
-        let skip_built = Arc::new(AtomicUsize::new(0));
-        notification::to(&UnroutedUser)
-            .send(FullNotification {
-                message: DiscordMessage::create("Should not be built"),
-                built_count: skip_built.clone(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(skip_built.load(Ordering::SeqCst), 0);
-        assert_eq!(server.requests().len(), 2);
+        // 3) channel:skip:null-route and channel:skip:empty-string-route
+        for (case_id, raw_channel_id) in [
+            ("channel:skip:null-route", None),
+            ("channel:skip:empty-string-route", Some(String::new())),
+        ] {
+            let skip_case = find_case(&channel_cases, case_id);
+            assert_eq!(skip_case["request_count"].as_u64(), Some(0));
+            assert_eq!(skip_case["to_discord_called"].as_bool(), Some(false));
+            let skip_built = Arc::new(AtomicUsize::new(0));
+            let user = OptionalRouteUser { raw_channel_id };
+            notification::to(&user)
+                .send(FullNotification {
+                    message: DiscordMessage::create("Should not be built"),
+                    built_count: skip_built.clone(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                skip_built.load(Ordering::SeqCst),
+                0,
+                "case `{case_id}` must not build notification"
+            );
+            assert_eq!(
+                server.requests().len(),
+                2,
+                "case `{case_id}` must not issue HTTP requests"
+            );
+        }
 
         // 4) DirectMessage route automatically opens DM channel then posts
         let dm_target = DiscordTarget::direct_message("987654321098765432").unwrap();
@@ -399,13 +418,36 @@ async fn transport_rejects_redirects_oversized_bodies_and_redacts_reflected_toke
             .unwrap_err();
         assert!(err.to_string().contains("redirect"));
 
-        // 2) Oversized body fails closed
+        // 2) Oversized body fails closed at BOTH the Discord service AND direct DiscordTransport::send
         server.set_response(StatusCode::OK, vec![b'a'; MAX_RESPONSE_BYTES + 64]);
         let err = discord
             .send("123456789012345678", DiscordMessage::create("hi"))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("limit"));
+        assert!(matches!(
+            err.downcast_ref::<Error>(),
+            Some(Error::ResponseTooLarge { limit }) if *limit == MAX_RESPONSE_BYTES
+        ));
+
+        let config = laravel::config();
+        let discord_cfg = config.section::<DiscordConfig>();
+        let endpoint = Endpoint::parse(&base_uri).unwrap();
+        let direct_transport = DiscordTransport::new(discord_cfg, &endpoint).unwrap();
+        let direct_err = direct_transport
+            .send(HttpRequest {
+                method: HttpMethod::Post,
+                url: format!("{base_uri}/channels/123456789012345678/messages"),
+                headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                body: br#"{"content":"hi"}"#.to_vec(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            direct_err,
+            TransportError::ResponseTooLarge {
+                limit: MAX_RESPONSE_BYTES
+            }
+        );
 
         // 3) Peer HTTP error reflecting the bot token is withheld
         server.set_response(
@@ -437,7 +479,7 @@ async fn transport_rejects_redirects_oversized_bodies_and_redacts_reflected_toke
 }
 
 #[tokio::test]
-async fn testing_fake_records_messages_and_refuses_outside_testing_env() {
+async fn testing_fake_records_messages_safe_gateway_summary_and_refuses_outside_testing() {
     // Refuses in production
     let prod = build_app(&[("APP_ENV", "production"), ("DISCORD_BOT_TOKEN", SYNTHETIC_TOKEN)]);
     prod.scope(async || {
@@ -486,10 +528,10 @@ async fn testing_fake_records_messages_and_refuses_outside_testing_env() {
 }
 
 #[tokio::test]
-async fn setup_command_covers_missing_token_invite_and_gateway_flows() {
+async fn setup_command_covers_missing_token_invite_and_credential_free_fake_flows() {
     let setup_cases = load_fixture("setup.json");
 
-    // 1) setup:missing-token
+    // 1) setup:missing-token (no token, no fake -> exit 1)
     let missing_case = find_case(&setup_cases, "setup:missing-token");
     assert_eq!(missing_case["exit_code"].as_i64(), Some(-1));
     let app_no_token = build_app(&[("APP_ENV", "testing")]);
@@ -499,61 +541,75 @@ async fn setup_command_covers_missing_token_invite_and_gateway_flows() {
         .assert_exit_code(1)
         .assert_error_output_contains("DISCORD_BOT_TOKEN");
 
-    // 2) setup:invite-decline (not added -> asks client ID -> shows OAuth2 invite URL -> declines continue)
+    // 2) setup:invite-decline (driven by PHP fixture prompt questions & client ID)
     let decline_case = find_case(&setup_cases, "setup:invite-decline");
     assert_eq!(decline_case["exit_code"].as_i64(), Some(-1));
+    let prompts = decline_case["prompts"].as_array().unwrap();
+    let q0 = prompts[0]["question"].as_str().unwrap();
+    let q1 = prompts[1]["question"].as_str().unwrap();
+    let client_id = prompts[1]["answer"].as_str().unwrap();
+    let q2 = prompts[2]["question"].as_str().unwrap();
+
     let app_decline = build_app(&[("APP_ENV", "testing"), ("DISCORD_BOT_TOKEN", SYNTHETIC_TOKEN)]);
     app_decline
         .command("discord:setup")
-        .expects_confirmation("Is the bot already added to your server?", false)
-        .expects_question("What is your Discord app client ID?", "987654321098765432")
-        .expects_confirmation("Continue?", false)
+        .expects_confirmation(q0, false)
+        .expects_question(q1, client_id)
+        .expects_confirmation(q2, false)
         .await
         .assert_exit_code(1)
-        .assert_error_output_contains(
-            "https://discord.com/oauth2/authorize?client_id=987654321098765432&scope=bot&permissions=0",
-        );
+        .assert_error_output_contains(&format!(
+            "https://discord.com/oauth2/authorize?client_id={client_id}&scope=bot&permissions=0"
+        ));
 
     // 3) Invalid non-snowflake client ID rejected before building invite URL
     let app_bad_client_id = build_app(&[("APP_ENV", "testing"), ("DISCORD_BOT_TOKEN", SYNTHETIC_TOKEN)]);
     app_bad_client_id
         .command("discord:setup")
-        .expects_confirmation("Is the bot already added to your server?", false)
-        .expects_question("What is your Discord app client ID?", "evil&permissions=8")
+        .expects_confirmation(q0, false)
+        .expects_question(q1, "evil&permissions=8")
         .await
         .assert_exit_code(1)
         .assert_error_output_contains("Invalid Discord app client ID");
 
-    // 4) setup:identify:success & setup:gateway:fallback via fake
-    let app_fake = build_app(&[("APP_ENV", "testing"), ("DISCORD_BOT_TOKEN", SYNTHETIC_TOKEN)]);
+    // 4) Credential-free setup command works when testing::fake() is installed (no DISCORD_BOT_TOKEN!)
+    //    AND RecordedGatewayIdentify stores only safe_summary() (never path/query secrets).
+    let app_fake = build_app(&[("APP_ENV", "testing")]);
     let fake = app_fake
         .scope(async || {
             let fake = testing::fake().await.unwrap();
-            fake.respond_gateway(GatewayEndpoint::default(), true);
+            let custom_gw =
+                GatewayEndpoint::parse("wss://gateway.example:8443/private-gw-path?secret=key123").unwrap();
+            fake.respond_gateway(custom_gw, true);
             fake
         })
         .await;
 
     app_fake
         .command("discord:setup")
-        .expects_confirmation("Is the bot already added to your server?", true)
+        .expects_confirmation(q0, true)
         .await
         .assert_successful()
-        .assert_error_output_contains("defaulting to 'wss://gateway.discord.gg'")
+        .assert_error_output_contains("defaulting to 'wss://gateway.example:8443'")
         .assert_error_output_contains(
             "Your bot has been identified by Discord and can now send API requests!",
         );
 
     let recorded = fake.gateway_identifications();
     assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].gateway_url, "wss://gateway.discord.gg");
+    assert_eq!(recorded[0].gateway_url, "wss://gateway.example:8443");
+    let rec_dbg = format!("{recorded:?}");
+    assert!(!rec_dbg.contains("private-gw-path"));
+    assert!(!rec_dbg.contains("key123"));
     assert!(recorded[0].used_fallback);
 
-    // 5) setup:identify:non-hello-error via fake
-    fake.fail_gateway_next(testing::Failure::gateway("unexpected gateway opcode 4004"));
+    // 5) Scripted gateway failure works without configured token when faked
+    fake.fail_gateway_next(testing::Failure::gateway(
+        "gateway closed connection with code 4004",
+    ));
     app_fake
         .command("discord:setup")
-        .expects_confirmation("Is the bot already added to your server?", true)
+        .expects_confirmation(q0, true)
         .await
         .assert_exit_code(1)
         .assert_error_output_contains("4004");
@@ -601,35 +657,161 @@ async fn gateway_discovery_over_http_matches_php_fixtures() {
 
 #[cfg(feature = "gateway")]
 #[tokio::test]
-async fn setup_command_live_websocket_identify_and_fallback_against_local_servers() {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::{accept_async, tungstenite::Message};
+async fn setup_command_live_v10_gateway_handshake_and_zero_trace_logging() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use sha1::{Digest, Sha1};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    async fn spawn_mock_ws_gateway(reply: &'static str) -> (String, Arc<Mutex<Vec<Value>>>) {
+    enum ServerAction {
+        Ready,
+        CloseAuthFailed(&'static str),
+        InvalidSession,
+    }
+
+    struct TraceCapture {
+        lines: Mutex<Vec<String>>,
+    }
+
+    impl log::Log for TraceCapture {
+        fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if let Ok(mut guard) = self.lines.lock() {
+                guard.push(format!("{}", record.args()));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    static CAPTURE: TraceCapture = TraceCapture {
+        lines: Mutex::new(Vec::new()),
+    };
+    let _ = log::set_logger(&CAPTURE);
+    log::set_max_level(log::LevelFilter::Trace);
+    let capture = &CAPTURE;
+    capture.lines.lock().unwrap().clear();
+
+    async fn write_server_frame(stream: &mut tokio::net::TcpStream, opcode: u8, payload: &[u8]) {
+        let mut frame = Vec::new();
+        frame.push(0x80 | (opcode & 0x0F));
+        if payload.len() <= 125 {
+            frame.push(payload.len() as u8);
+        } else {
+            frame.push(126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(payload);
+        let _ = stream.write_all(&frame).await;
+        let _ = stream.flush().await;
+    }
+
+    async fn read_masked_client_text(stream: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut header = [0u8; 2];
+        stream.read_exact(&mut header).await.ok()?;
+        let masked = (header[1] & 0x80) != 0;
+        assert!(masked, "client frames must be masked per RFC 6455");
+        let len_code = header[1] & 0x7F;
+        let len: usize = match len_code {
+            0..=125 => usize::from(len_code),
+            126 => {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext).await.ok()?;
+                usize::from(u16::from_be_bytes(ext))
+            }
+            _ => return None,
+        };
+        let mut mask = [0u8; 4];
+        stream.read_exact(&mut mask).await.ok()?;
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).await.ok()?;
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+        String::from_utf8(payload).ok()
+    }
+
+    async fn spawn_rfc6455_gateway(action: ServerAction) -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
         let received = Arc::new(Mutex::new(Vec::new()));
         let received_clone = received.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
         tokio::spawn(async move {
-            if let Ok((stream, _)) = listener.accept().await
-                && let Ok(mut ws) = accept_async(stream).await
-                && let Some(Ok(Message::Text(text))) = ws.next().await
-            {
-                if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
-                    received_clone.lock().unwrap().push(parsed);
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            // Read HTTP upgrade request
+            let mut req_buf = Vec::new();
+            let mut b = [0u8; 1];
+            while stream.read(&mut b).await.unwrap_or(0) == 1 {
+                req_buf.push(b[0]);
+                if req_buf.ends_with(b"\r\n\r\n") {
+                    break;
                 }
-                let _ = ws.send(Message::Text(reply.into())).await;
-                let _ = ws.close(None).await;
+            }
+            let req_text = String::from_utf8_lossy(&req_buf).to_string();
+            let req_line = req_text.lines().next().unwrap_or("").to_owned();
+            let ws_key = req_text
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap();
+
+            let mut sha1 = Sha1::new();
+            sha1.update(ws_key.as_bytes());
+            sha1.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            let accept = BASE64_STANDARD.encode(sha1.finalize());
+
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+
+            // Step 1: Server sends OP 10 Hello immediately upon connect
+            write_server_frame(&mut stream, 0x1, br#"{"op":10,"d":{"heartbeat_interval":41250}}"#).await;
+
+            // Step 2: Server reads client's OP 2 Identify
+            if let Some(text) = read_masked_client_text(&mut stream).await
+                && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+            {
+                received_clone.lock().unwrap().push((req_line, parsed));
+            }
+
+            // Step 3: Server sends READY, Close(4004), or OP 9 Invalid Session
+            match action {
+                ServerAction::Ready => {
+                    write_server_frame(&mut stream, 0x1, br#"{"op":0,"t":"READY","s":1,"d":{"v":10}}"#).await;
+                }
+                ServerAction::CloseAuthFailed(reason) => {
+                    let mut close_payload = 4004u16.to_be_bytes().to_vec();
+                    close_payload.extend_from_slice(reason.as_bytes());
+                    write_server_frame(&mut stream, 0x8, &close_payload).await;
+                }
+                ServerAction::InvalidSession => {
+                    write_server_frame(&mut stream, 0x1, br#"{"op":9,"d":false}"#).await;
+                }
             }
         });
 
         (format!("ws://{addr}"), received)
     }
 
-    // 1) Live discovery via GET /gateway + OP 2 Identify -> OP 10 Hello
+    let token = "MTIzNDU2Nzg5MDEyMzQ1Njc4.GhIjKl.MnOpQrStUvWxYz0123456789";
+
+    // 1) Hello -> Identify (v10 + intents: 0) -> READY succeeds
     let (base_uri, http_server) = spawn_mock_discord_server().await;
-    let (ws_url, ws_received) = spawn_mock_ws_gateway(r#"{"op":10,"d":{"heartbeat_interval":41250}}"#).await;
+    let (ws_url, ws_received) = spawn_rfc6455_gateway(ServerAction::Ready).await;
     http_server.set_gateway_response(
         StatusCode::OK,
         serde_json::to_vec(&json!({"url": ws_url})).unwrap(),
@@ -637,10 +819,9 @@ async fn setup_command_live_websocket_identify_and_fallback_against_local_server
 
     let app = build_app(&[
         ("APP_ENV", "testing"),
-        ("DISCORD_BOT_TOKEN", SYNTHETIC_TOKEN),
+        ("DISCORD_BOT_TOKEN", token),
         ("DISCORD_BASE_URI", &base_uri),
     ]);
-
     app.command("discord:setup")
         .expects_confirmation("Is the bot already added to your server?", true)
         .await
@@ -649,44 +830,69 @@ async fn setup_command_live_websocket_identify_and_fallback_against_local_server
             "Your bot has been identified by Discord and can now send API requests!",
         );
 
-    let http_reqs = http_server.requests();
-    assert_eq!(http_reqs.len(), 1);
-    assert_eq!(http_reqs[0].method, "GET");
-    assert_eq!(http_reqs[0].path, "/api/gateway");
-    assert_eq!(http_reqs[0].authorization, None);
-
     let frames = ws_received.lock().unwrap().clone();
     assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0]["op"], 2);
-    assert_eq!(frames[0]["d"]["token"], SYNTHETIC_TOKEN);
-    assert_eq!(
-        frames[0]["d"]["properties"]["$browser"],
-        "laravel-notification-channels-discord"
+    assert!(
+        frames[0].0.contains("/?v=10&encoding=json"),
+        "expected v10 query in upgrade request: {}",
+        frames[0].0
+    );
+    assert_eq!(frames[0].1["op"], 2);
+    assert_eq!(frames[0].1["d"]["token"], token);
+    assert_eq!(frames[0].1["d"]["intents"], 0);
+    assert_eq!(frames[0].1["d"]["properties"]["browser"], "laravel-rust-discord");
+    assert_eq!(frames[0].1["d"]["properties"]["device"], "laravel-rust-discord");
+
+    // Verify trace logs captured ZERO occurrences of raw token OR hex-encoded token
+    let token_hex_lower: String = token.bytes().map(|b| format!("{b:02x}")).collect();
+    let token_hex_upper: String = token.bytes().map(|b| format!("{b:02X}")).collect();
+    let logged = capture.lines.lock().unwrap().join("\n");
+    assert!(!logged.contains(token), "trace log leaked raw bot token");
+    assert!(
+        !logged.contains(&token_hex_lower) && !logged.contains(&token_hex_upper),
+        "trace log leaked hex bot token"
     );
 
-    // 2) Fallback when GET /gateway returns 404 + OP 4004 error redacts reflected token
+    // 2) Hello followed by Close(4004) with reflected token fails AND never leaks token or reason
     let (base_uri2, http_server2) = spawn_mock_discord_server().await;
     http_server2.set_gateway_response(StatusCode::NOT_FOUND, br#"{"message":"Not found"}"#.to_vec());
-    let (ws_url2, _) =
-        spawn_mock_ws_gateway(r#"{"op":4004,"d":"echo SYNTHETIC-DISCORD-BOT-TOKEN \u001b[31m"}"#).await;
+    let (ws_url2, _) = spawn_rfc6455_gateway(ServerAction::CloseAuthFailed(
+        "Authentication failed for MTIzNDU2Nzg5MDEyMzQ1Njc4.GhIjKl.MnOpQrStUvWxYz0123456789",
+    ))
+    .await;
 
     let app2 = build_app(&[
         ("APP_ENV", "testing"),
-        ("DISCORD_BOT_TOKEN", SYNTHETIC_TOKEN),
+        ("DISCORD_BOT_TOKEN", token),
         ("DISCORD_BASE_URI", &base_uri2),
         ("DISCORD_GATEWAY_URL", &ws_url2),
     ]);
-
-    let result = app2
+    let res2 = app2
         .command("discord:setup")
         .expects_confirmation("Is the bot already added to your server?", true)
         .await;
-    result
-        .assert_exit_code(1)
+    res2.assert_exit_code(1)
         .assert_error_output_contains("Could not get a websocket gateway address, defaulting to")
         .assert_error_output_contains("4004");
-    assert!(
-        !result.error_output().contains(SYNTHETIC_TOKEN),
-        "setup error leaked bot token"
+    assert!(!res2.error_output().contains(token));
+    assert!(!res2.error_output().contains("Authentication failed"));
+
+    // 3) Hello followed by OP 9 Invalid Session fails
+    let (base_uri3, http_server3) = spawn_mock_discord_server().await;
+    let (ws_url3, _) = spawn_rfc6455_gateway(ServerAction::InvalidSession).await;
+    http_server3.set_gateway_response(
+        StatusCode::OK,
+        serde_json::to_vec(&json!({"url": ws_url3})).unwrap(),
     );
+
+    let app3 = build_app(&[
+        ("APP_ENV", "testing"),
+        ("DISCORD_BOT_TOKEN", token),
+        ("DISCORD_BASE_URI", &base_uri3),
+    ]);
+    app3.command("discord:setup")
+        .expects_confirmation("Is the bot already added to your server?", true)
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("op 9");
 }

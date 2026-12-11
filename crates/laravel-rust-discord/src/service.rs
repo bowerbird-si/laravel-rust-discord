@@ -16,7 +16,7 @@ use crate::config::{ConfigError, DiscordConfig};
 use crate::testing::FakeState;
 use crate::transport::DiscordTransport;
 #[cfg(feature = "gateway")]
-use crate::transport::TungsteniteGatewayTransport;
+use crate::transport::WebSocketGatewayTransport;
 
 /// Discord Bot REST API client backed by [`DiscordTransport`].
 pub type DiscordClient = Client<DiscordTransport>;
@@ -140,7 +140,7 @@ impl Discord {
         let msg = message.into();
         let channel = Snowflake::parse(channel_id.as_ref())?;
         let payload = msg.to_payload();
-        if let Some(fake) = self.fake() {
+        if let Some(fake) = self.fake()? {
             return Ok(fake.record_send(&channel, Some(&msg), &payload)?);
         }
         Ok(self.client()?.send(&channel, &msg).await?)
@@ -155,7 +155,7 @@ impl Discord {
     /// Returns [`laravel::Error`] on configuration, validation, transport, or Discord API error.
     pub async fn send_raw(&self, channel_id: impl AsRef<str>, payload: &Value) -> laravel::Result<Value> {
         let channel = Snowflake::parse(channel_id.as_ref())?;
-        if let Some(fake) = self.fake() {
+        if let Some(fake) = self.fake()? {
             return Ok(fake.record_send(&channel, None, payload)?);
         }
         Ok(self.client()?.send_raw(&channel, payload).await?)
@@ -171,7 +171,7 @@ impl Discord {
     /// Returns [`laravel::Error`] on configuration, validation, transport, or Discord API error.
     pub async fn get_private_channel(&self, user_id: impl AsRef<str>) -> laravel::Result<Snowflake> {
         let user = Snowflake::parse(user_id.as_ref())?;
-        if let Some(fake) = self.fake() {
+        if let Some(fake) = self.fake()? {
             return Ok(fake.record_private_channel(&user)?);
         }
         Ok(self.client()?.get_private_channel(&user).await?)
@@ -183,8 +183,8 @@ impl Discord {
     ///
     /// Returns [`laravel::Error`] on configuration, transport, or validation error.
     pub async fn get_gateway(&self) -> laravel::Result<GatewayEndpoint> {
-        if let Some(fake) = self.fake() {
-            return Ok(fake.gateway_resolution().endpoint);
+        if let Some(fake) = self.fake()? {
+            return Ok(fake.gateway_resolution()?.endpoint);
         }
         Ok(self.client()?.get_gateway().await?)
     }
@@ -196,27 +196,27 @@ impl Discord {
     ///
     /// # Errors
     ///
-    /// Returns [`laravel::Error`] only if the service configuration itself is invalid.
+    /// Returns [`laravel::Error`] only if the service configuration or fake lock is invalid.
     pub async fn get_gateway_or_default(&self) -> laravel::Result<GatewayResolution> {
-        if let Some(fake) = self.fake() {
-            return Ok(fake.gateway_resolution());
+        if let Some(fake) = self.fake()? {
+            return Ok(fake.gateway_resolution()?);
         }
         Ok(self.client()?.get_gateway_or_default().await)
     }
 
-    /// Performs the gateway OP 2 Identify / OP 10 Hello handshake using a caller-supplied
-    /// [`GatewayTransport`].
+    /// Performs the Discord Gateway v10 `Hello -> Identify -> READY` handshake using a
+    /// caller-supplied [`GatewayTransport`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] on missing token, transport failure, or unexpected gateway opcode.
+    /// Returns [`Error`] on missing token, transport failure, close code, or unexpected opcode.
     pub async fn identify_gateway_with<G: GatewayTransport>(
         &self,
         gateway_transport: &G,
         properties: &GatewayIdentifyProperties,
     ) -> Result<GatewayResolution, Error> {
-        if let Some(fake) = self.fake() {
-            let resolution = fake.gateway_resolution();
+        if let Some(fake) = self.fake()? {
+            let resolution = fake.gateway_resolution()?;
             fake.record_gateway_identify(&resolution, properties)?;
             return Ok(resolution);
         }
@@ -226,7 +226,8 @@ impl Discord {
         client.identify_gateway(gateway_transport, properties).await
     }
 
-    /// Performs the live Discord WebSocket gateway identify handshake (`gateway` Cargo feature).
+    /// Performs the live Discord Gateway v10 `Hello -> Identify -> READY` handshake (`gateway`
+    /// Cargo feature).
     ///
     /// # Errors
     ///
@@ -234,7 +235,7 @@ impl Discord {
     /// gateway handshake fails.
     #[cfg(feature = "gateway")]
     pub async fn identify_gateway(&self) -> laravel::Result<GatewayResolution> {
-        let transport = TungsteniteGatewayTransport::new(self.inner.timeout, self.inner.connect_timeout);
+        let transport = WebSocketGatewayTransport::new(self.inner.timeout, self.inner.connect_timeout);
         Ok(self
             .identify_gateway_with(&transport, &GatewayIdentifyProperties::default())
             .await?)
@@ -246,7 +247,7 @@ impl Discord {
         resolution: &GatewayResolution,
         properties: &GatewayIdentifyProperties,
     ) -> Result<(), Error> {
-        if let Some(fake) = self.fake() {
+        if let Some(fake) = self.fake()? {
             return fake.record_gateway_identify(resolution, properties);
         }
 
@@ -255,7 +256,7 @@ impl Discord {
             let client = self
                 .client()
                 .map_err(|err| Error::Communication(err.to_string()))?;
-            let transport = TungsteniteGatewayTransport::new(self.inner.timeout, self.inner.connect_timeout);
+            let transport = WebSocketGatewayTransport::new(self.inner.timeout, self.inner.connect_timeout);
             client
                 .identify_at(&transport, &resolution.endpoint, properties)
                 .await
@@ -271,14 +272,27 @@ impl Discord {
         }
     }
 
-    pub(crate) fn set_fake(&self, state: Option<FakeState>) {
-        if let Ok(mut guard) = self.inner.fake.lock() {
-            *guard = state;
-        }
+    pub(crate) fn is_faked(&self) -> Result<bool, Error> {
+        Ok(self.fake()?.is_some())
     }
 
-    pub(crate) fn fake(&self) -> Option<FakeState> {
-        self.inner.fake.lock().ok().and_then(|g| g.clone())
+    pub(crate) fn set_fake(&self, state: Option<FakeState>) -> Result<(), Error> {
+        let mut guard = self
+            .inner
+            .fake
+            .lock()
+            .map_err(|_| Error::Communication("Discord testing fake state lock poisoned".to_owned()))?;
+        *guard = state;
+        Ok(())
+    }
+
+    pub(crate) fn fake(&self) -> Result<Option<FakeState>, Error> {
+        let guard = self
+            .inner
+            .fake
+            .lock()
+            .map_err(|_| Error::Communication("Discord testing fake state lock poisoned".to_owned()))?;
+        Ok(guard.clone())
     }
 }
 

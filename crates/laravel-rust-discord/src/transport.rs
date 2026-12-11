@@ -1,4 +1,4 @@
-//! Dedicated `reqwest` REST transport and optional `tokio-tungstenite` gateway transport
+//! Dedicated `reqwest` REST transport and optional pure-Rust RFC 6455 gateway transport
 //! for `laravel-rust-discord`.
 
 use std::fmt;
@@ -122,8 +122,9 @@ impl DiscordTransport {
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
             if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                body.resize(MAX_RESPONSE_BYTES + 1, 0);
-                break;
+                return Err(TransportError::ResponseTooLarge {
+                    limit: MAX_RESPONSE_BYTES,
+                });
             }
             body.extend_from_slice(&chunk);
         }
@@ -170,38 +171,46 @@ mod ws {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use futures_util::{SinkExt, StreamExt};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use laravel_rust_discord_core::{
-        GatewayEndpoint, GatewayTransport, MAX_GATEWAY_FRAME_BYTES, TransportError,
+        GatewayEndpoint, GatewayExchange, GatewayTransport, MAX_GATEWAY_FRAME_BYTES, TransportError,
     };
     use rustls::pki_types::ServerName;
-    use tokio::io::{AsyncRead, AsyncWrite};
+    use serde_json::Value;
+    use sha1::{Digest, Sha1};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
     use tokio_rustls::TlsConnector;
-    use tokio_tungstenite::{
-        client_async_with_config,
-        tungstenite::{Error as WsError, Message, protocol::WebSocketConfig},
-    };
     use url::Url;
+    use zeroize::Zeroizing;
 
-    /// Maximum non-text control frames skipped before failing the gateway handshake.
-    const MAX_CONTROL_FRAMES: usize = 8;
+    /// RFC 6455 GUID appended to `Sec-WebSocket-Key` when computing `Sec-WebSocket-Accept`.
+    const WS_ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+    /// Maximum HTTP/1.1 WebSocket upgrade response header block size (8 KiB).
+    const MAX_HANDSHAKE_HEADER_BYTES: usize = 8 * 1024;
+
+    /// Maximum control frames or non-READY heartbeat frames processed before aborting.
+    const MAX_INTERMEDIATE_FRAMES: usize = 8;
 
     trait WsIo: AsyncRead + AsyncWrite + Send + Unpin {}
     impl<T: AsyncRead + AsyncWrite + Send + Unpin> WsIo for T {}
 
-    /// Live WebSocket [`GatewayTransport`] backed by `tokio-tungstenite` and `rustls`.
+    /// Minimal, zero-logging RFC 6455 WebSocket [`GatewayTransport`] backed by `tokio` and `rustls`.
     ///
-    /// Enabled by the optional `gateway` Cargo feature. Enforces connect and total operation
-    /// timeouts, TLS certificate verification using `webpki-roots` on `wss://` endpoints,
-    /// no-redirect handshakes, and [`MAX_GATEWAY_FRAME_BYTES`] frame/message limits.
+    /// Enabled by the optional `gateway` Cargo feature. Performs the Discord Gateway v10
+    /// `Hello (op 10) -> Identify (op 2) -> READY (op 0)` lifecycle without emitting any frame
+    /// payload bytes or close reasons to `log` or `tracing`. Enforces connect and total operation
+    /// timeouts, TLS certificate verification using `webpki-roots` on `wss://`, no-redirect HTTP
+    /// 101 handshakes, and [`MAX_GATEWAY_FRAME_BYTES`] message/frame limits.
     #[derive(Debug, Clone)]
-    pub struct TungsteniteGatewayTransport {
+    pub struct WebSocketGatewayTransport {
         timeout: Duration,
         connect_timeout: Duration,
     }
 
-    impl TungsteniteGatewayTransport {
+    impl WebSocketGatewayTransport {
         /// Creates a new WebSocket gateway transport with the given operation and connect timeouts.
         #[must_use]
         pub const fn new(timeout: Duration, connect_timeout: Duration) -> Self {
@@ -211,12 +220,13 @@ mod ws {
             }
         }
 
-        async fn run_exchange(
+        async fn run_handshake(
             &self,
             endpoint: &GatewayEndpoint,
-            outbound_text: String,
-        ) -> Result<String, TransportError> {
-            let url = Url::parse(endpoint.as_str())
+            identify_text: Zeroizing<String>,
+        ) -> Result<GatewayExchange, TransportError> {
+            let connect_uri = endpoint.v10_connect_uri();
+            let url = Url::parse(&connect_uri)
                 .map_err(|_| TransportError::Connect("invalid Discord gateway URL".to_owned()))?;
             let host = url
                 .host_str()
@@ -235,86 +245,411 @@ mod ws {
                 .port_or_known_default()
                 .ok_or_else(|| TransportError::Connect("gateway URL missing port".to_owned()))?;
 
-            // Strip brackets for IPv6 literals when connecting via TcpStream::connect((host, port)).
             let dial_host = host.trim_start_matches('[').trim_end_matches(']');
             let tcp = tokio::time::timeout(self.connect_timeout, TcpStream::connect((dial_host, port)))
                 .await
                 .map_err(|_| TransportError::Timeout("gateway TCP connect timed out".to_owned()))?
                 .map_err(|_| TransportError::Connect("connection to Discord gateway failed".to_owned()))?;
 
-            let stream: Box<dyn WsIo> = if secure {
+            let io: Box<dyn WsIo> = if secure {
                 let tls = wrap_tls(tcp, dial_host, self.connect_timeout).await?;
                 Box::new(tls)
             } else {
                 Box::new(tcp)
             };
 
-            let ws_config = WebSocketConfig::default()
-                .max_message_size(Some(MAX_GATEWAY_FRAME_BYTES))
-                .max_frame_size(Some(MAX_GATEWAY_FRAME_BYTES));
+            let mut stream = BufReader::new(io);
+            perform_http_upgrade(&mut stream, &url, &host, port, secure).await?;
 
-            let (mut ws, _) = client_async_with_config(endpoint.as_str(), stream, Some(ws_config))
-                .await
-                .map_err(map_ws_error)?;
-
-            ws.send(Message::Text(outbound_text.into()))
-                .await
-                .map_err(map_ws_error)?;
-
-            let mut control_frames = 0usize;
-            while let Some(item) = ws.next().await {
-                let frame = item.map_err(map_ws_error)?;
-                match frame {
-                    Message::Text(text) => {
-                        let _ = ws.close(None).await;
-                        return Ok(text.to_string());
-                    }
-                    Message::Ping(payload) => {
-                        control_frames += 1;
-                        if control_frames > MAX_CONTROL_FRAMES {
-                            return Err(TransportError::Connect(
-                                "gateway sent too many control frames before replying".to_owned(),
-                            ));
-                        }
-                        let _ = ws.send(Message::Pong(payload)).await;
-                    }
-                    Message::Pong(_) => {
-                        control_frames += 1;
-                        if control_frames > MAX_CONTROL_FRAMES {
-                            return Err(TransportError::Connect(
-                                "gateway sent too many control frames before replying".to_owned(),
-                            ));
-                        }
-                    }
-                    Message::Close(_) => {
-                        return Err(TransportError::Connect(
-                            "Discord gateway closed the connection before replying".to_owned(),
-                        ));
-                    }
-                    Message::Binary(_) | Message::Frame(_) => {
-                        return Err(TransportError::Connect(
-                            "Discord gateway sent an unexpected non-text frame".to_owned(),
-                        ));
-                    }
-                }
+            // Step 1: Read initial OP 10 Hello frame BEFORE sending any credentials.
+            let hello_frame = read_next_text_frame(&mut stream).await?;
+            let is_hello = serde_json::from_str::<Value>(&hello_frame)
+                .ok()
+                .and_then(|v| v.get("op").and_then(Value::as_i64))
+                == Some(10);
+            if !is_hello {
+                let _ = write_masked_close(&mut stream, 1000).await;
+                return Ok(GatewayExchange {
+                    hello_frame,
+                    response_frame: None,
+                });
             }
 
+            // Step 2: Send masked OP 2 Identify frame (zero logging, zeroized buffer).
+            write_masked_frame(&mut stream, 0x1, identify_text.as_bytes()).await?;
+
+            // Step 3: Wait for post-Identify response (skipping bounded Heartbeat/ACK frames).
+            for _ in 0..=MAX_INTERMEDIATE_FRAMES {
+                let frame = read_next_text_frame(&mut stream).await?;
+                let op = serde_json::from_str::<Value>(&frame)
+                    .ok()
+                    .and_then(|v| v.get("op").and_then(Value::as_i64));
+                if matches!(op, Some(1 | 11)) {
+                    continue;
+                }
+                let _ = write_masked_close(&mut stream, 1000).await;
+                return Ok(GatewayExchange {
+                    hello_frame,
+                    response_frame: Some(frame),
+                });
+            }
+
+            let _ = write_masked_close(&mut stream, 1000).await;
             Err(TransportError::Connect(
-                "Discord gateway closed the connection without replying".to_owned(),
+                "gateway sent too many control frames before replying".to_owned(),
             ))
         }
     }
 
-    impl GatewayTransport for TungsteniteGatewayTransport {
-        async fn exchange(
+    impl GatewayTransport for WebSocketGatewayTransport {
+        async fn identify_handshake(
             &self,
             endpoint: &GatewayEndpoint,
-            outbound_text: String,
-        ) -> Result<String, TransportError> {
-            tokio::time::timeout(self.timeout, self.run_exchange(endpoint, outbound_text))
+            identify_text: Zeroizing<String>,
+        ) -> Result<GatewayExchange, TransportError> {
+            tokio::time::timeout(self.timeout, self.run_handshake(endpoint, identify_text))
                 .await
                 .map_err(|_| TransportError::Timeout("gateway identify timed out".to_owned()))?
         }
+    }
+
+    async fn perform_http_upgrade<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: &mut BufReader<S>,
+        url: &Url,
+        host: &str,
+        port: u16,
+        secure: bool,
+    ) -> Result<(), TransportError> {
+        let mut key_raw = [0u8; 16];
+        getrandom::fill(&mut key_raw)
+            .map_err(|_| TransportError::Connect("Discord gateway WebSocket error".to_owned()))?;
+        let ws_key = BASE64_STANDARD.encode(key_raw);
+
+        let default_port = if secure { 443 } else { 80 };
+        let host_header = if port == default_port {
+            host.to_owned()
+        } else {
+            format!("{host}:{port}")
+        };
+        let path = if url.path().is_empty() { "/" } else { url.path() };
+        let target = match url.query() {
+            Some(q) => format!("{path}?{q}"),
+            None => path.to_owned(),
+        };
+
+        let request = format!(
+            "GET {target} HTTP/1.1\r\n\
+             Host: {host_header}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: {ws_key}\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream
+            .get_mut()
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|_| TransportError::Connect("connection to Discord gateway failed".to_owned()))?;
+        stream
+            .get_mut()
+            .flush()
+            .await
+            .map_err(|_| TransportError::Connect("connection to Discord gateway failed".to_owned()))?;
+
+        let header_bytes = read_http_header_block(stream).await?;
+        let header_str = std::str::from_utf8(&header_bytes)
+            .map_err(|_| TransportError::Connect("Discord gateway WebSocket error".to_owned()))?;
+
+        let mut lines = header_str.split("\r\n");
+        let status_line = lines
+            .next()
+            .ok_or_else(|| TransportError::Connect("Discord gateway WebSocket error".to_owned()))?;
+        let status_code = parse_http_status(status_line)?;
+        if (300..400).contains(&status_code) {
+            return Err(TransportError::Connect(
+                "unexpected gateway redirect rejected".to_owned(),
+            ));
+        }
+        if status_code != 101 {
+            return Err(TransportError::Connect(
+                "Discord gateway WebSocket error".to_owned(),
+            ));
+        }
+
+        let mut has_upgrade = false;
+        let mut has_connection = false;
+        let mut accept_header: Option<&str> = None;
+
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                let name = name.trim();
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket") {
+                    has_upgrade = true;
+                } else if name.eq_ignore_ascii_case("connection")
+                    && value
+                        .split(',')
+                        .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+                {
+                    has_connection = true;
+                } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
+                    accept_header = Some(value);
+                }
+            }
+        }
+
+        let mut sha1 = Sha1::new();
+        sha1.update(ws_key.as_bytes());
+        sha1.update(WS_ACCEPT_GUID.as_bytes());
+        let expected_accept = BASE64_STANDARD.encode(sha1.finalize());
+
+        if !has_upgrade || !has_connection || accept_header != Some(expected_accept.as_str()) {
+            return Err(TransportError::Connect(
+                "Discord gateway WebSocket error".to_owned(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    async fn read_http_header_block<S: AsyncRead + Unpin>(
+        stream: &mut BufReader<S>,
+    ) -> Result<Vec<u8>, TransportError> {
+        let mut buf = Vec::with_capacity(512);
+        let mut byte = [0u8; 1];
+        while buf.len() < MAX_HANDSHAKE_HEADER_BYTES {
+            let n = stream
+                .read(&mut byte)
+                .await
+                .map_err(|_| TransportError::Connect("connection to Discord gateway failed".to_owned()))?;
+            if n == 0 {
+                return Err(TransportError::Connect(
+                    "Discord gateway closed the connection before replying".to_owned(),
+                ));
+            }
+            buf.push(byte[0]);
+            if buf.ends_with(b"\r\n\r\n") {
+                return Ok(buf);
+            }
+        }
+        Err(TransportError::Connect(
+            "gateway frame exceeded size limit".to_owned(),
+        ))
+    }
+
+    fn parse_http_status(status_line: &str) -> Result<u16, TransportError> {
+        let mut parts = status_line.split_whitespace();
+        let version = parts.next().unwrap_or("");
+        let code_str = parts.next().unwrap_or("");
+        if !version.starts_with("HTTP/1.") {
+            return Err(TransportError::Connect(
+                "Discord gateway WebSocket error".to_owned(),
+            ));
+        }
+        code_str
+            .parse::<u16>()
+            .map_err(|_| TransportError::Connect("Discord gateway WebSocket error".to_owned()))
+    }
+
+    /// Reads the next complete RFC 6455 Text message (handling fragmentation and Ping/Pong).
+    async fn read_next_text_frame<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: &mut BufReader<S>,
+    ) -> Result<String, TransportError> {
+        let mut message_buf = Vec::new();
+        let mut in_text_message = false;
+        let mut control_count = 0usize;
+
+        loop {
+            let (fin, opcode, payload) = read_raw_frame(stream).await?;
+            match opcode {
+                0x1 => {
+                    if in_text_message {
+                        return Err(TransportError::Connect(
+                            "Discord gateway WebSocket error".to_owned(),
+                        ));
+                    }
+                    if payload.len() > MAX_GATEWAY_FRAME_BYTES {
+                        return Err(TransportError::Connect(
+                            "gateway frame exceeded size limit".to_owned(),
+                        ));
+                    }
+                    message_buf.extend_from_slice(&payload);
+                    if fin {
+                        return String::from_utf8(message_buf).map_err(|_| {
+                            TransportError::Connect("Discord gateway WebSocket error".to_owned())
+                        });
+                    }
+                    in_text_message = true;
+                }
+                0x0 => {
+                    if !in_text_message {
+                        return Err(TransportError::Connect(
+                            "Discord gateway WebSocket error".to_owned(),
+                        ));
+                    }
+                    if message_buf.len().saturating_add(payload.len()) > MAX_GATEWAY_FRAME_BYTES {
+                        return Err(TransportError::Connect(
+                            "gateway frame exceeded size limit".to_owned(),
+                        ));
+                    }
+                    message_buf.extend_from_slice(&payload);
+                    if fin {
+                        return String::from_utf8(message_buf).map_err(|_| {
+                            TransportError::Connect("Discord gateway WebSocket error".to_owned())
+                        });
+                    }
+                }
+                0x9 => {
+                    // Ping control frame (must be unfragmented, <= 125 bytes per RFC 6455)
+                    control_count += 1;
+                    if !fin || payload.len() > 125 || control_count > MAX_INTERMEDIATE_FRAMES {
+                        return Err(TransportError::Connect(
+                            "gateway sent too many control frames before replying".to_owned(),
+                        ));
+                    }
+                    write_masked_frame(stream, 0xA, &payload).await?;
+                }
+                0xA => {
+                    // Pong control frame
+                    control_count += 1;
+                    if !fin || payload.len() > 125 || control_count > MAX_INTERMEDIATE_FRAMES {
+                        return Err(TransportError::Connect(
+                            "gateway sent too many control frames before replying".to_owned(),
+                        ));
+                    }
+                }
+                0x8 => {
+                    // Close frame: extract only the 2-byte close code, NEVER untrusted close reason text
+                    let code = if payload.len() >= 2 {
+                        Some(u16::from_be_bytes([payload[0], payload[1]]))
+                    } else {
+                        None
+                    };
+                    return Err(TransportError::GatewayClose { code });
+                }
+                _ => {
+                    return Err(TransportError::Connect(
+                        "Discord gateway sent an unexpected non-text frame".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn read_raw_frame<S: AsyncRead + Unpin>(
+        stream: &mut BufReader<S>,
+    ) -> Result<(bool, u8, Vec<u8>), TransportError> {
+        let mut header = [0u8; 2];
+        stream.read_exact(&mut header).await.map_err(|_| {
+            TransportError::Connect("Discord gateway closed the connection before replying".to_owned())
+        })?;
+
+        let fin = (header[0] & 0x80) != 0;
+        let rsv = header[0] & 0x70;
+        let opcode = header[0] & 0x0F;
+        let masked = (header[1] & 0x80) != 0;
+        let len_code = header[1] & 0x7F;
+
+        // Reject reserved bits or masked server->client frames (RFC 6455 section 5.1/5.2).
+        if rsv != 0 || masked {
+            return Err(TransportError::Connect(
+                "Discord gateway WebSocket error".to_owned(),
+            ));
+        }
+
+        let payload_len: usize = match len_code {
+            0..=125 => usize::from(len_code),
+            126 => {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext).await.map_err(|_| {
+                    TransportError::Connect(
+                        "Discord gateway closed the connection before replying".to_owned(),
+                    )
+                })?;
+                usize::from(u16::from_be_bytes(ext))
+            }
+            127 => {
+                let mut ext = [0u8; 8];
+                stream.read_exact(&mut ext).await.map_err(|_| {
+                    TransportError::Connect(
+                        "Discord gateway closed the connection before replying".to_owned(),
+                    )
+                })?;
+                let raw = u64::from_be_bytes(ext);
+                if raw > MAX_GATEWAY_FRAME_BYTES as u64 {
+                    return Err(TransportError::Connect(
+                        "gateway frame exceeded size limit".to_owned(),
+                    ));
+                }
+                usize::try_from(raw)
+                    .map_err(|_| TransportError::Connect("gateway frame exceeded size limit".to_owned()))?
+            }
+            _ => unreachable!(),
+        };
+
+        if payload_len > MAX_GATEWAY_FRAME_BYTES {
+            return Err(TransportError::Connect(
+                "gateway frame exceeded size limit".to_owned(),
+            ));
+        }
+
+        let mut payload = vec![0u8; payload_len];
+        stream.read_exact(&mut payload).await.map_err(|_| {
+            TransportError::Connect("Discord gateway closed the connection before replying".to_owned())
+        })?;
+
+        Ok((fin, opcode, payload))
+    }
+
+    async fn write_masked_frame<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: &mut BufReader<S>,
+        opcode: u8,
+        payload: &[u8],
+    ) -> Result<(), TransportError> {
+        let mut mask = [0u8; 4];
+        getrandom::fill(&mut mask)
+            .map_err(|_| TransportError::Connect("Discord gateway WebSocket error".to_owned()))?;
+
+        let mut frame = Zeroizing::new(Vec::with_capacity(14 + payload.len()));
+        frame.push(0x80 | (opcode & 0x0F));
+
+        let len = payload.len();
+        if len <= 125 {
+            frame.push(0x80 | (len as u8));
+        } else if let Ok(len16) = u16::try_from(len) {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&len16.to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+
+        frame.extend_from_slice(&mask);
+        for (idx, &byte) in payload.iter().enumerate() {
+            frame.push(byte ^ mask[idx & 3]);
+        }
+
+        stream
+            .get_mut()
+            .write_all(&frame)
+            .await
+            .map_err(|_| TransportError::Connect("connection to Discord gateway failed".to_owned()))?;
+        stream
+            .get_mut()
+            .flush()
+            .await
+            .map_err(|_| TransportError::Connect("connection to Discord gateway failed".to_owned()))?;
+        Ok(())
+    }
+
+    async fn write_masked_close<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: &mut BufReader<S>,
+        code: u16,
+    ) -> Result<(), TransportError> {
+        write_masked_frame(stream, 0x8, &code.to_be_bytes()).await
     }
 
     async fn wrap_tls(
@@ -342,17 +677,7 @@ mod ws {
             .map_err(|_| TransportError::Timeout("gateway TLS handshake timed out".to_owned()))?
             .map_err(|_| TransportError::Connect("gateway TLS handshake failed".to_owned()))
     }
-
-    fn map_ws_error(err: WsError) -> TransportError {
-        match err {
-            WsError::Http(reply) if reply.status().is_redirection() => {
-                TransportError::Connect("unexpected gateway redirect rejected".to_owned())
-            }
-            WsError::Capacity(_) => TransportError::Connect("gateway frame exceeded size limit".to_owned()),
-            _ => TransportError::Connect("Discord gateway WebSocket error".to_owned()),
-        }
-    }
 }
 
 #[cfg(feature = "gateway")]
-pub use ws::TungsteniteGatewayTransport;
+pub use ws::WebSocketGatewayTransport;

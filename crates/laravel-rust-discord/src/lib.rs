@@ -20,13 +20,13 @@
 //! # Gateway setup (`discord:setup`)
 //!
 //! Enable the optional `gateway` Cargo feature to let `discord:setup` open a TLS WebSocket
-//! connection to Discord's gateway (`wss://gateway.discord.gg`) and perform the one-time OP 2
-//! Identify handshake.
+//! connection to Discord's Gateway v10 (`wss://gateway.discord.gg/?v=10&encoding=json`) and
+//! perform the `Hello -> Identify -> READY` handshake without logging credentials.
 //!
 //! # Testing
 //!
 //! [`testing::fake`] intercepts [`DiscordChannel`], [`Discord`] service calls, and `discord:setup`
-//! gateway exchanges in `APP_ENV=testing` without network calls.
+//! gateway exchanges in `APP_ENV=testing` without requiring a bot token or network calls.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
@@ -45,18 +45,18 @@ pub use config::{ConfigError, DiscordConfig};
 pub use laravel::notification::Receives;
 pub use laravel_rust_discord_core::{
     API_BASE_URI, BotToken, Client, DEFAULT_CONNECT_TIMEOUT, DEFAULT_GATEWAY_URI, DEFAULT_TIMEOUT,
-    DiscordMessage, Endpoint, Error, GatewayEndpoint, GatewayIdentifyProperties, GatewayResolution,
-    GatewayTransport, HttpMethod, HttpRequest, HttpResponse, MAX_GATEWAY_FRAME_BYTES, MAX_RESPONSE_BYTES,
-    REDACTED, Snowflake, Transport, TransportError, WITHHELD_DESCRIPTION, build_identify_payload,
-    build_oauth_authorize_url, decode_gateway_url, decode_http_error, decode_response, is_loopback_endpoint,
-    parse_gateway_hello, parse_retry_after, redact_token, sanitize_gateway_error, sanitize_peer_message,
-    sanitize_transport_message,
+    DiscordMessage, Endpoint, Error, GatewayEndpoint, GatewayExchange, GatewayIdentifyProperties,
+    GatewayResolution, GatewayTransport, HttpMethod, HttpRequest, HttpResponse, MAX_GATEWAY_FRAME_BYTES,
+    MAX_RESPONSE_BYTES, REDACTED, Snowflake, Transport, TransportError, WITHHELD_DESCRIPTION,
+    build_identify_payload, build_oauth_authorize_url, decode_gateway_url, decode_http_error,
+    decode_response, is_loopback_endpoint, parse_gateway_hello, parse_gateway_ready, parse_retry_after,
+    redact_token, sanitize_gateway_error, sanitize_peer_message, sanitize_transport_message,
 };
 pub use provider::DiscordServiceProvider;
 pub use service::{Discord, DiscordClient};
 pub use transport::DiscordTransport;
 #[cfg(feature = "gateway")]
-pub use transport::TungsteniteGatewayTransport;
+pub use transport::WebSocketGatewayTransport;
 
 /// Returns the version of this crate.
 ///
