@@ -218,6 +218,30 @@ fn endpoint_and_gateway_validation_reject_encoded_dot_segments_and_fqdn_root_dot
     assert!(GatewayEndpoint::parse_discovered("ws://127.0.0.1:9000", &local_ep).is_ok());
     assert!(GatewayEndpoint::parse_discovered("ws://localhost:9000", &local_ep).is_err());
     assert!(GatewayEndpoint::parse_discovered("wss://evil.example", &local_ep).is_err());
+
+    // v10_connect_uri preserves custom paths and enforces v=10&encoding=json
+    assert_eq!(
+        GatewayEndpoint::default().v10_connect_uri(),
+        "wss://gateway.discord.gg/?v=10&encoding=json"
+    );
+    assert_eq!(
+        GatewayEndpoint::parse("wss://gateway.example/socket")
+            .unwrap()
+            .v10_connect_uri(),
+        "wss://gateway.example/socket?v=10&encoding=json"
+    );
+    assert_eq!(
+        GatewayEndpoint::parse("wss://gateway.example/socket?cluster=one")
+            .unwrap()
+            .v10_connect_uri(),
+        "wss://gateway.example/socket?cluster=one&v=10&encoding=json"
+    );
+    assert_eq!(
+        GatewayEndpoint::parse("wss://gateway.example/socket?v=9&encoding=etf&cluster=two")
+            .unwrap()
+            .v10_connect_uri(),
+        "wss://gateway.example/socket?cluster=two&v=10&encoding=json"
+    );
 }
 
 #[test]
@@ -274,7 +298,15 @@ fn redaction_size_bounds_and_malformed_codes_fail_closed() {
         ),
         REDACTED
     );
-
+    // Trailing sentence period or surrounding dots must not bypass shape redaction
+    assert_eq!(
+        redact_token(&format!("Leaked {token}."), "OTHER-DIFFERENT-TOKEN"),
+        format!("Leaked {REDACTED}.")
+    );
+    assert_eq!(
+        redact_token(&format!("prefix.{token}.suffix"), "OTHER-DIFFERENT-TOKEN"),
+        format!("prefix.{REDACTED}.suffix")
+    );
     // sanitize_transport_message withholds arbitrary strings
     assert_eq!(
         sanitize_transport_message(&format!("failed with {token}"), token),
@@ -348,10 +380,43 @@ fn redaction_size_bounds_and_malformed_codes_fail_closed() {
     assert!(!gw_text.contains('\x1b'));
     assert!(gw_text.contains("4004"));
 
-    // Malformed / out-of-range `code` on 2xx responses must fail closed with InvalidResponse
+    // Hello without valid positive heartbeat_interval must fail
+    assert!(matches!(
+        parse_gateway_hello(r#"{"op":10}"#, &bot),
+        Err(Error::Gateway(_))
+    ));
+    assert!(matches!(
+        parse_gateway_hello(r#"{"op":10,"d":{"heartbeat_interval":0}}"#, &bot),
+        Err(Error::Gateway(_))
+    ));
+
+    // Exact integral codes within i64 (including 2^53 and i64::MAX) map to Error::Api
+    for (raw_code, expected) in [
+        ("9007199254740992.0", 9_007_199_254_740_992_i64),
+        ("9223372036854775807.0", i64::MAX),
+        ("1.0003e4", 10_003_i64),
+    ] {
+        let resp = HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: format!(r#"{{"code":{raw_code},"message":"Unknown channel"}}"#).into_bytes(),
+        };
+        assert_eq!(
+            decode_response(&resp, token).unwrap_err().api_code(),
+            Some(expected),
+            "exact integral code `{raw_code}` must map to Error::Api({expected})"
+        );
+    }
+
+    // Malformed / fractional / underflowing / out-of-range `code` on 2xx responses must fail closed
     for bad_code_body in [
+        r#"{"code":1e-400,"message":"underflow"}"#,
+        r#"{"code":-1e-400,"message":"neg-underflow"}"#,
+        r#"{"code":10003.0000000000001,"message":"tiny-frac"}"#,
         r#"{"code":18446744073709551615,"message":"overflow"}"#,
         r#"{"code":9223372036854775808,"message":"overflow"}"#,
+        r#"{"code":9223372036854775808.0,"message":"overflow-float"}"#,
+        r#"{"code":1e30,"message":"overflow-exp"}"#,
         r#"{"code":-1,"message":"negative"}"#,
         r#"{"code":1.5,"message":"fractional"}"#,
         r#"{"code":"not-a-number","message":"string"}"#,

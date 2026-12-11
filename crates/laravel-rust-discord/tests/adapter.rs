@@ -665,10 +665,14 @@ async fn setup_command_live_v10_gateway_handshake_and_zero_trace_logging() {
 
     enum ServerAction {
         Ready,
+        HeartbeatThenReady,
         CloseAuthFailed(&'static str),
         InvalidSession,
+        UnsolicitedProtocol,
+        UnsolicitedExtension,
+        DuplicateAccept,
+        NonMinimalFrameLength,
     }
-
     struct TraceCapture {
         lines: Mutex<Vec<String>>,
     }
@@ -694,7 +698,16 @@ async fn setup_command_live_v10_gateway_handshake_and_zero_trace_logging() {
     log::set_max_level(log::LevelFilter::Trace);
     let capture = &CAPTURE;
     capture.lines.lock().unwrap().clear();
-
+    log::trace!("discord-setup-trace-sentinel");
+    assert!(
+        capture
+            .lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("discord-setup-trace-sentinel")),
+        "trace capture logger must be active"
+    );
     async fn write_server_frame(stream: &mut tokio::net::TcpStream, opcode: u8, payload: &[u8]) {
         let mut frame = Vec::new();
         frame.push(0x80 | (opcode & 0x0F));
@@ -770,13 +783,38 @@ async fn setup_command_live_v10_gateway_handshake_and_zero_trace_logging() {
             sha1.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
             let accept = BASE64_STANDARD.encode(sha1.finalize());
 
+            let extra_headers = match action {
+                ServerAction::UnsolicitedProtocol => "Sec-WebSocket-Protocol: chat\r\n",
+                ServerAction::UnsolicitedExtension => "Sec-WebSocket-Extensions: permessage-deflate\r\n",
+                ServerAction::DuplicateAccept => "Sec-WebSocket-Accept: INVALID==\r\n",
+                _ => "",
+            };
             let resp = format!(
                 "HTTP/1.1 101 Switching Protocols\r\n\
                  Upgrade: websocket\r\n\
                  Connection: Upgrade\r\n\
+                 {extra_headers}\
                  Sec-WebSocket-Accept: {accept}\r\n\r\n"
             );
             let _ = stream.write_all(resp.as_bytes()).await;
+
+            if matches!(
+                action,
+                ServerAction::UnsolicitedProtocol
+                    | ServerAction::UnsolicitedExtension
+                    | ServerAction::DuplicateAccept
+            ) {
+                return;
+            }
+
+            if matches!(action, ServerAction::NonMinimalFrameLength) {
+                // RFC 6455 §5.2 violation: 16-bit extended length encoding for a 5-byte payload.
+                let mut bad_frame = vec![0x81, 126, 0, 5];
+                bad_frame.extend_from_slice(b"hello");
+                let _ = stream.write_all(&bad_frame).await;
+                let _ = stream.flush().await;
+                return;
+            }
 
             // Step 1: Server sends OP 10 Hello immediately upon connect
             write_server_frame(&mut stream, 0x1, br#"{"op":10,"d":{"heartbeat_interval":41250}}"#).await;
@@ -785,13 +823,25 @@ async fn setup_command_live_v10_gateway_handshake_and_zero_trace_logging() {
             if let Some(text) = read_masked_client_text(&mut stream).await
                 && let Ok(parsed) = serde_json::from_str::<Value>(&text)
             {
-                received_clone.lock().unwrap().push((req_line, parsed));
+                received_clone.lock().unwrap().push((req_line.clone(), parsed));
             }
 
-            // Step 3: Server sends READY, Close(4004), or OP 9 Invalid Session
+            // Step 3: Server sends READY, OP 1 Heartbeat then READY, Close(4004), or OP 9 Invalid Session
             match action {
                 ServerAction::Ready => {
                     write_server_frame(&mut stream, 0x1, br#"{"op":0,"t":"READY","s":1,"d":{"v":10}}"#).await;
+                }
+                ServerAction::HeartbeatThenReady => {
+                    write_server_frame(&mut stream, 0x1, br#"{"op":1,"d":null}"#).await;
+                    // Require client to answer with OP 1 Heartbeat before sending READY!
+                    if let Some(hb_text) = read_masked_client_text(&mut stream).await
+                        && let Ok(hb_json) = serde_json::from_str::<Value>(&hb_text)
+                    {
+                        received_clone.lock().unwrap().push((req_line, hb_json));
+                        write_server_frame(&mut stream, 0x1, br#"{"op":11}"#).await;
+                        write_server_frame(&mut stream, 0x1, br#"{"op":0,"t":"READY","s":1,"d":{"v":10}}"#)
+                            .await;
+                    }
                 }
                 ServerAction::CloseAuthFailed(reason) => {
                     let mut close_payload = 4004u16.to_be_bytes().to_vec();
@@ -801,6 +851,10 @@ async fn setup_command_live_v10_gateway_handshake_and_zero_trace_logging() {
                 ServerAction::InvalidSession => {
                     write_server_frame(&mut stream, 0x1, br#"{"op":9,"d":false}"#).await;
                 }
+                ServerAction::UnsolicitedProtocol
+                | ServerAction::UnsolicitedExtension
+                | ServerAction::DuplicateAccept
+                | ServerAction::NonMinimalFrameLength => {}
             }
         });
 
@@ -895,4 +949,55 @@ async fn setup_command_live_v10_gateway_handshake_and_zero_trace_logging() {
         .await
         .assert_exit_code(1)
         .assert_error_output_contains("op 9");
+
+    // 4) Gateway requesting OP 1 Heartbeat before READY receives client's OP 1 reply and succeeds
+    let (base_uri4, http_server4) = spawn_mock_discord_server().await;
+    let (ws_url4, ws_received4) = spawn_rfc6455_gateway(ServerAction::HeartbeatThenReady).await;
+    http_server4.set_gateway_response(
+        StatusCode::OK,
+        serde_json::to_vec(&json!({"url": ws_url4})).unwrap(),
+    );
+    let app4 = build_app(&[
+        ("APP_ENV", "testing"),
+        ("DISCORD_BOT_TOKEN", token),
+        ("DISCORD_BASE_URI", &base_uri4),
+    ]);
+    app4.command("discord:setup")
+        .expects_confirmation("Is the bot already added to your server?", true)
+        .await
+        .assert_successful();
+    let hb_frames = ws_received4.lock().unwrap().clone();
+    assert_eq!(hb_frames.len(), 2);
+    assert_eq!(hb_frames[0].1["op"], 2);
+    assert_eq!(hb_frames[1].1["op"], 1);
+
+    // 5) RFC 6455 invalid upgrades (unsolicited protocol/extension, duplicate accept) and non-minimal
+    //    frame length encodings are rejected without succeeding
+    for action in [
+        ServerAction::UnsolicitedProtocol,
+        ServerAction::UnsolicitedExtension,
+        ServerAction::DuplicateAccept,
+        ServerAction::NonMinimalFrameLength,
+    ] {
+        let (base_uri_bad, http_server_bad) = spawn_mock_discord_server().await;
+        let (ws_url_bad, ws_received_bad) = spawn_rfc6455_gateway(action).await;
+        http_server_bad.set_gateway_response(
+            StatusCode::OK,
+            serde_json::to_vec(&json!({"url": ws_url_bad})).unwrap(),
+        );
+        let app_bad = build_app(&[
+            ("APP_ENV", "testing"),
+            ("DISCORD_BOT_TOKEN", token),
+            ("DISCORD_BASE_URI", &base_uri_bad),
+        ]);
+        app_bad
+            .command("discord:setup")
+            .expects_confirmation("Is the bot already added to your server?", true)
+            .await
+            .assert_exit_code(1);
+        assert!(
+            ws_received_bad.lock().unwrap().is_empty(),
+            "invalid RFC 6455 upgrade/frame must fail before sending Identify"
+        );
+    }
 }

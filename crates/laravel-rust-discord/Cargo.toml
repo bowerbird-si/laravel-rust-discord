@@ -26,6 +26,7 @@ gateway = [
     "dep:webpki-roots",
     "dep:zeroize",
     "tokio/io-util",
+    "tokio/macros",
     "tokio/net",
 ]
 

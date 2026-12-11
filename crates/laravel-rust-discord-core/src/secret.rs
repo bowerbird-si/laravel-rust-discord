@@ -328,7 +328,7 @@ fn contains_token_fragment(haystack: &str, token: &str) -> bool {
 
 fn contains_discord_token_shape(text: &str) -> bool {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
-        .any(is_discord_token_shape)
+        .any(has_discord_token_triplet)
 }
 
 fn redact_discord_token_shapes(text: &str) -> String {
@@ -341,12 +341,7 @@ fn redact_discord_token_shapes(text: &str) -> String {
             while i < bytes.len() && is_token_char(bytes[i]) {
                 i += 1;
             }
-            let slice = &text[start..i];
-            if is_discord_token_shape(slice) {
-                out.push_str(REDACTED);
-            } else {
-                out.push_str(slice);
-            }
+            redact_token_run(&text[start..i], &mut out);
         } else if let Some(ch) = text[i..].chars().next() {
             out.push(ch);
             i += ch.len_utf8();
@@ -361,14 +356,39 @@ const fn is_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
 }
 
+fn has_discord_token_triplet(run: &str) -> bool {
+    let parts: Vec<&str> = run.split('.').collect();
+    parts
+        .windows(3)
+        .any(|w| is_discord_token_triplet(w[0], w[1], w[2]))
+}
+
+fn redact_token_run(run: &str, out: &mut String) {
+    if !has_discord_token_triplet(run) {
+        out.push_str(run);
+        return;
+    }
+    let parts: Vec<&str> = run.split('.').collect();
+    let mut idx = 0;
+    let mut first_emitted = true;
+    while idx < parts.len() {
+        if !first_emitted {
+            out.push('.');
+        }
+        first_emitted = false;
+        if idx + 2 < parts.len() && is_discord_token_triplet(parts[idx], parts[idx + 1], parts[idx + 2]) {
+            out.push_str(REDACTED);
+            idx += 3;
+        } else {
+            out.push_str(parts[idx]);
+            idx += 1;
+        }
+    }
+}
+
 /// Detects standard Discord three-part bot token shapes:
 /// `<base64url >= 18>.<base64url >= 4>.<base64url >= 16>`.
-fn is_discord_token_shape(candidate: &str) -> bool {
-    let mut parts = candidate.split('.');
-    let (Some(p1), Some(p2), Some(p3), None) = (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
+fn is_discord_token_triplet(p1: &str, p2: &str, p3: &str) -> bool {
     p1.len() >= 18
         && p2.len() >= 4
         && p3.len() >= 16

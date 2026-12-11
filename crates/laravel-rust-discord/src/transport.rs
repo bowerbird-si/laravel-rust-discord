@@ -179,7 +179,7 @@ mod ws {
     use rustls::pki_types::ServerName;
     use serde_json::Value;
     use sha1::{Digest, Sha1};
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
     use tokio_rustls::TlsConnector;
     use url::Url;
@@ -261,30 +261,70 @@ mod ws {
             let mut stream = BufReader::new(io);
             perform_http_upgrade(&mut stream, &url, &host, port, secure).await?;
 
-            // Step 1: Read initial OP 10 Hello frame BEFORE sending any credentials.
+            // Step 1: Read initial OP 10 Hello frame and validate heartbeat_interval BEFORE sending credentials.
             let hello_frame = read_next_text_frame(&mut stream).await?;
-            let is_hello = serde_json::from_str::<Value>(&hello_frame)
-                .ok()
-                .and_then(|v| v.get("op").and_then(Value::as_i64))
+            let hello_parsed = serde_json::from_str::<Value>(&hello_frame).ok();
+            let is_hello = hello_parsed
+                .as_ref()
+                .and_then(|v| v.get("op"))
+                .and_then(Value::as_i64)
                 == Some(10);
-            if !is_hello {
+            let heartbeat_interval_ms = hello_parsed
+                .as_ref()
+                .and_then(|v| v.get("d"))
+                .and_then(|d| d.get("heartbeat_interval"))
+                .and_then(Value::as_u64)
+                .filter(|ms| (1..=600_000).contains(ms));
+            let Some(heartbeat_interval_ms) = is_hello.then_some(heartbeat_interval_ms).flatten() else {
                 let _ = write_masked_close(&mut stream, 1000).await;
                 return Ok(GatewayExchange {
                     hello_frame,
                     response_frame: None,
                 });
-            }
+            };
 
             // Step 2: Send masked OP 2 Identify frame (zero logging, zeroized buffer).
             write_masked_frame(&mut stream, 0x1, identify_text.as_bytes()).await?;
 
-            // Step 3: Wait for post-Identify response (skipping bounded Heartbeat/ACK frames).
+            // Step 3: Wait for post-Identify response while servicing OP 1 heartbeat requests and
+            // periodic heartbeat ticks within the overall timeout deadline.
+            let mut last_seq: Option<u64> = None;
+            let mut heartbeat_timer = tokio::time::interval(Duration::from_millis(heartbeat_interval_ms));
+            heartbeat_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            heartbeat_timer.tick().await;
+
             for _ in 0..=MAX_INTERMEDIATE_FRAMES {
+                let readable = tokio::select! {
+                    res = stream.fill_buf() => {
+                        let buf = res.map_err(|_| {
+                            TransportError::Connect(
+                                "Discord gateway closed the connection before replying".to_owned(),
+                            )
+                        })?;
+                        if buf.is_empty() {
+                            return Err(TransportError::Connect(
+                                "Discord gateway closed the connection without replying".to_owned(),
+                            ));
+                        }
+                        true
+                    }
+                    _ = heartbeat_timer.tick() => false,
+                };
+                if !readable {
+                    write_heartbeat_frame(&mut stream, last_seq).await?;
+                    continue;
+                }
                 let frame = read_next_text_frame(&mut stream).await?;
-                let op = serde_json::from_str::<Value>(&frame)
-                    .ok()
-                    .and_then(|v| v.get("op").and_then(Value::as_i64));
-                if matches!(op, Some(1 | 11)) {
+                let parsed = serde_json::from_str::<Value>(&frame).ok();
+                if let Some(s) = parsed.as_ref().and_then(|v| v.get("s")).and_then(Value::as_u64) {
+                    last_seq = Some(s);
+                }
+                let op = parsed.as_ref().and_then(|v| v.get("op")).and_then(Value::as_i64);
+                if op == Some(1) {
+                    write_heartbeat_frame(&mut stream, last_seq).await?;
+                    continue;
+                }
+                if op == Some(11) {
                     continue;
                 }
                 let _ = write_masked_close(&mut stream, 1000).await;
@@ -384,20 +424,35 @@ mod ws {
             if line.is_empty() {
                 break;
             }
-            if let Some((name, value)) = line.split_once(':') {
-                let name = name.trim();
-                let value = value.trim();
-                if name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket") {
-                    has_upgrade = true;
-                } else if name.eq_ignore_ascii_case("connection")
-                    && value
-                        .split(',')
-                        .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
-                {
-                    has_connection = true;
-                } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
-                    accept_header = Some(value);
+            let Some((name, value)) = line.split_once(':') else {
+                return Err(TransportError::Connect(
+                    "Discord gateway WebSocket error".to_owned(),
+                ));
+            };
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("sec-websocket-extensions")
+                || name.eq_ignore_ascii_case("sec-websocket-protocol")
+            {
+                // Client offered no extensions or subprotocols; reject unsolicited selections (RFC 6455 §4.1).
+                return Err(TransportError::Connect(
+                    "Discord gateway WebSocket error".to_owned(),
+                ));
+            } else if name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket") {
+                has_upgrade = true;
+            } else if name.eq_ignore_ascii_case("connection")
+                && value
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+            {
+                has_connection = true;
+            } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
+                if accept_header.is_some() {
+                    return Err(TransportError::Connect(
+                        "Discord gateway WebSocket error".to_owned(),
+                    ));
                 }
+                accept_header = Some(value);
             }
         }
 
@@ -569,7 +624,14 @@ mod ws {
                         "Discord gateway closed the connection before replying".to_owned(),
                     )
                 })?;
-                usize::from(u16::from_be_bytes(ext))
+                let raw = u16::from_be_bytes(ext);
+                // RFC 6455 §5.2 requires minimal-length encoding.
+                if raw < 126 {
+                    return Err(TransportError::Connect(
+                        "Discord gateway WebSocket error".to_owned(),
+                    ));
+                }
+                usize::from(raw)
             }
             127 => {
                 let mut ext = [0u8; 8];
@@ -579,6 +641,12 @@ mod ws {
                     )
                 })?;
                 let raw = u64::from_be_bytes(ext);
+                // RFC 6455 §5.2: MSB must be 0 and length must be > 65535.
+                if (raw & (1u64 << 63)) != 0 || raw <= u64::from(u16::MAX) {
+                    return Err(TransportError::Connect(
+                        "Discord gateway WebSocket error".to_owned(),
+                    ));
+                }
                 if raw > MAX_GATEWAY_FRAME_BYTES as u64 {
                     return Err(TransportError::Connect(
                         "gateway frame exceeded size limit".to_owned(),
@@ -650,6 +718,17 @@ mod ws {
         code: u16,
     ) -> Result<(), TransportError> {
         write_masked_frame(stream, 0x8, &code.to_be_bytes()).await
+    }
+
+    async fn write_heartbeat_frame<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: &mut BufReader<S>,
+        last_seq: Option<u64>,
+    ) -> Result<(), TransportError> {
+        let payload = match last_seq {
+            Some(seq) => format!(r#"{{"op":1,"d":{seq}}}"#),
+            None => r#"{"op":1,"d":null}"#.to_owned(),
+        };
+        write_masked_frame(stream, 0x1, payload.as_bytes()).await
     }
 
     async fn wrap_tls(

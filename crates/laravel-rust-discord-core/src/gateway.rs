@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
@@ -204,14 +204,28 @@ impl GatewayEndpoint {
         &self.uri
     }
 
-    /// Returns the WebSocket URI with `?v=10&encoding=json` appended when no query string is set.
+    /// Returns the WebSocket URI with `v=10` and `encoding=json` enforced while preserving the
+    /// configured path and any other query parameters.
     #[must_use]
     pub fn v10_connect_uri(&self) -> String {
-        if self.uri.contains('?') {
-            self.uri.clone()
-        } else {
-            format!("{}/?v=10&encoding=json", self.uri)
+        let Ok(mut url) = Url::parse(&self.uri) else {
+            return self.uri.clone();
+        };
+        let preserved: Vec<(String, String)> = url
+            .query_pairs()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("v") && !k.eq_ignore_ascii_case("encoding"))
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.clear();
+            for (k, v) in preserved {
+                pairs.append_pair(&k, &v);
+            }
+            pairs.append_pair("v", "10");
+            pairs.append_pair("encoding", "json");
         }
+        url.into()
     }
 
     /// Returns a safe scheme+host(+port) summary suitable for logs, fakes, and console warnings.
@@ -289,48 +303,78 @@ pub fn build_identify_payload(
     token: &BotToken,
     properties: &GatewayIdentifyProperties,
 ) -> Result<Zeroizing<String>, Error> {
-    let payload = json!({
-        "op": 2,
-        "d": {
-            "token": token.expose_secret(),
-            "intents": 0,
-            "properties": {
-                "os": properties.os,
-                "browser": properties.browser,
-                "device": properties.device,
+    #[derive(serde::Serialize)]
+    struct IdentifyProps<'a> {
+        os: &'a str,
+        browser: &'a str,
+        device: &'a str,
+    }
+    #[derive(serde::Serialize)]
+    struct IdentifyData<'a> {
+        token: &'a str,
+        intents: u64,
+        properties: IdentifyProps<'a>,
+    }
+    #[derive(serde::Serialize)]
+    struct IdentifyFrame<'a> {
+        op: u8,
+        d: IdentifyData<'a>,
+    }
+
+    let frame = IdentifyFrame {
+        op: 2,
+        d: IdentifyData {
+            token: token.expose_secret(),
+            intents: 0,
+            properties: IdentifyProps {
+                os: &properties.os,
+                browser: &properties.browser,
+                device: &properties.device,
             },
         },
-    });
-    serde_json::to_string(&payload)
+    };
+    serde_json::to_string(&frame)
         .map(Zeroizing::new)
         .map_err(|err| Error::Serialization(err.to_string()))
 }
 
-/// Validates the initial Discord gateway frame, succeeding only on OP 10 (`Hello`).
+/// Validates the initial Discord gateway frame, succeeding only on OP 10 (`Hello`) with a valid
+/// positive `d.heartbeat_interval` (1..=600,000 ms).
 ///
-/// Fails closed if the frame exceeds [`MAX_GATEWAY_FRAME_BYTES`], is not valid JSON, or
-/// does not contain `"op": 10`. Error diagnostics never echo raw untrusted peer text.
+/// Fails closed if the frame exceeds [`MAX_GATEWAY_FRAME_BYTES`], is not valid JSON, does not
+/// contain `"op": 10`, or lacks a positive `d.heartbeat_interval`. Error diagnostics never echo
+/// raw untrusted peer text.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Gateway`] if the frame is oversized, malformed, or carries an opcode other
-/// than `10`.
+/// Returns [`Error::Gateway`] if the frame is oversized, malformed, carries an opcode other than
+/// `10`, or omits a valid `heartbeat_interval`.
 pub fn parse_gateway_hello(raw_frame: &str, token: &BotToken) -> Result<(), Error> {
     if raw_frame.len() > MAX_GATEWAY_FRAME_BYTES {
         return Err(Error::Gateway(format!(
             "gateway frame exceeded the {MAX_GATEWAY_FRAME_BYTES}-byte limit"
         )));
     }
-    let op = serde_json::from_str::<Value>(raw_frame)
-        .ok()
-        .and_then(|v| v.get("op").and_then(Value::as_i64));
-    if op == Some(10) {
-        return Ok(());
+    let parsed = serde_json::from_str::<Value>(raw_frame).ok();
+    let op = parsed.as_ref().and_then(|v| v.get("op")).and_then(Value::as_i64);
+    if op != Some(10) {
+        return Err(Error::Gateway(sanitize_gateway_error(
+            raw_frame,
+            token.expose_secret(),
+        )));
     }
-    Err(Error::Gateway(sanitize_gateway_error(
-        raw_frame,
-        token.expose_secret(),
-    )))
+    let valid_interval = parsed
+        .as_ref()
+        .and_then(|v| v.get("d"))
+        .and_then(|d| d.get("heartbeat_interval"))
+        .and_then(Value::as_u64)
+        .is_some_and(|ms| (1..=600_000).contains(&ms));
+    if !valid_interval {
+        return Err(Error::Gateway(
+            "gateway Hello frame missing valid heartbeat_interval".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Validates the post-Identify Discord gateway dispatch frame, succeeding only on OP 0 `READY`.

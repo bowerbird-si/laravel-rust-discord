@@ -548,78 +548,170 @@ pub fn decode_response(response: &HttpResponse, token: &str) -> Result<Value, Er
         ));
     };
 
-    if let Some(code_val) = obj.get("code")
-        && let Some(code) = parse_api_error_code(code_val)?
-    {
-        let message = obj
-            .get("message")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map_or_else(
-                || WITHHELD_DESCRIPTION.to_owned(),
-                |raw| sanitize_peer_message(raw, token),
-            );
-        return Err(Error::Api { code, message });
+    if obj.contains_key("code") {
+        #[derive(serde::Deserialize)]
+        struct RawCodeEnvelope<'a> {
+            #[serde(borrow)]
+            code: Option<&'a serde_json::value::RawValue>,
+        }
+        let raw_env: RawCodeEnvelope<'_> = serde_json::from_slice(&response.body)
+            .map_err(|_| Error::InvalidResponse("response body was not valid JSON".to_owned()))?;
+        if let Some(raw_code) = raw_env.code
+            && let Some(code) = parse_raw_api_error_code(raw_code.get())?
+        {
+            let message = obj
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || WITHHELD_DESCRIPTION.to_owned(),
+                    |raw| sanitize_peer_message(raw, token),
+                );
+            return Err(Error::Api { code, message });
+        }
     }
 
     Ok(value)
 }
 
-/// Parses the optional `"code"` field of a 2xx Discord JSON object.
-///
-/// Returns `Ok(None)` when `"code"` is `null` or zero (`0`, `0.0`, `"0"`), `Ok(Some(code))` when
-/// positive within `i64` (`10003`, `10003.0`, `"10003"`), and `Err(Error::InvalidResponse)` for
-/// negative, fractional, non-numeric, or out-of-range values so a malformed error code can never
-/// turn an error into delivery success.
-fn parse_api_error_code(value: &Value) -> Result<Option<i64>, Error> {
-    match value {
-        Value::Null => Ok(None),
-        Value::Number(num) => {
-            if let Some(i) = num.as_i64() {
-                if i == 0 {
-                    Ok(None)
-                } else if i > 0 {
-                    Ok(Some(i))
-                } else {
-                    Err(Error::InvalidResponse(
-                        "Discord response contained a negative `code` field".to_owned(),
-                    ))
-                }
-            } else if num.as_u64().is_some() {
-                Err(Error::InvalidResponse(
-                    "Discord response contained an out-of-range `code` field".to_owned(),
-                ))
-            } else if let Some(f) = num.as_f64()
-                && f.is_finite()
-                && f.fract() == 0.0
-                && (0.0..9_007_199_254_740_992.0).contains(&f)
-            {
-                let as_int = f as i64;
-                if as_int == 0 { Ok(None) } else { Ok(Some(as_int)) }
-            } else {
-                Err(Error::InvalidResponse(
-                    "Discord response contained an invalid numeric `code` field".to_owned(),
-                ))
-            }
+/// Parses the raw JSON token of the optional `"code"` field of a 2xx Discord JSON object using
+/// exact decimal arithmetic (never lossy `f64` conversion).
+fn parse_raw_api_error_code(raw: &str) -> Result<Option<i64>, Error> {
+    let trimmed = raw.trim();
+    if trimmed == "null" {
+        return Ok(None);
+    }
+    if trimmed.starts_with('"') {
+        let s: String = serde_json::from_str(trimmed).map_err(|_| {
+            Error::InvalidResponse("Discord response contained an invalid string `code` field".to_owned())
+        })?;
+        let inner = s.trim();
+        if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::InvalidResponse(
+                "Discord response contained a non-integer string `code` field".to_owned(),
+            ));
         }
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let parsed = inner.parse::<i64>().map_err(|_| {
+            Error::InvalidResponse(
+                "Discord response contained an out-of-range string `code` field".to_owned(),
+            )
+        })?;
+        return Ok((parsed > 0).then_some(parsed));
+    }
+    if trimmed.starts_with(|c: char| c == '-' || c.is_ascii_digit()) {
+        return parse_exact_json_number_code(trimmed);
+    }
+    Err(Error::InvalidResponse(
+        "Discord response contained an invalid `code` field".to_owned(),
+    ))
+}
+
+fn parse_exact_json_number_code(raw: &str) -> Result<Option<i64>, Error> {
+    let (negative, rest) = match raw.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, raw),
+    };
+
+    let (mantissa, exp_part) = match rest.find(['e', 'E']) {
+        Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
+        None => (rest, None),
+    };
+
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa, ""),
+    };
+
+    if int_part.is_empty()
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(Error::InvalidResponse(
+            "Discord response contained an invalid numeric `code` field".to_owned(),
+        ));
+    }
+
+    let mut all_digits = String::with_capacity(int_part.len() + frac_part.len());
+    all_digits.push_str(int_part);
+    all_digits.push_str(frac_part);
+
+    let trimmed_leading = all_digits.trim_start_matches('0');
+    if trimmed_leading.is_empty() {
+        return Ok(None);
+    }
+
+    if negative {
+        return Err(Error::InvalidResponse(
+            "Discord response contained a negative `code` field".to_owned(),
+        ));
+    }
+
+    let sig_digits = trimmed_leading.trim_end_matches('0');
+    let trailing_zeros = (trimmed_leading.len() - sig_digits.len()) as i128;
+    let frac_len = frac_part.len() as i128;
+
+    let exp: i128 = match exp_part {
+        None => 0,
+        Some(e_str) => {
+            let (exp_neg, exp_digits) = if let Some(r) = e_str.strip_prefix('-') {
+                (true, r)
+            } else if let Some(r) = e_str.strip_prefix('+') {
+                (false, r)
+            } else {
+                (false, e_str)
+            };
+            if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(Error::InvalidResponse(
-                    "Discord response contained a non-integer string `code` field".to_owned(),
+                    "Discord response contained an invalid numeric `code` field".to_owned(),
                 ));
             }
-            let parsed = trimmed.parse::<i64>().map_err(|_| {
-                Error::InvalidResponse(
-                    "Discord response contained an out-of-range string `code` field".to_owned(),
-                )
-            })?;
-            if parsed == 0 { Ok(None) } else { Ok(Some(parsed)) }
+            match exp_digits.parse::<i128>() {
+                Ok(val) => {
+                    if exp_neg {
+                        -val
+                    } else {
+                        val
+                    }
+                }
+                Err(_) => {
+                    return Err(Error::InvalidResponse(if exp_neg {
+                        "Discord response contained a fractional `code` field".to_owned()
+                    } else {
+                        "Discord response contained an out-of-range `code` field".to_owned()
+                    }));
+                }
+            }
         }
-        Value::Bool(_) | Value::Array(_) | Value::Object(_) => Err(Error::InvalidResponse(
-            "Discord response contained an invalid `code` field".to_owned(),
-        )),
+    };
+
+    let shift = exp - frac_len + trailing_zeros;
+    if shift < 0 {
+        return Err(Error::InvalidResponse(
+            "Discord response contained a fractional `code` field".to_owned(),
+        ));
     }
+    if (sig_digits.len() as i128) + shift > 19 {
+        return Err(Error::InvalidResponse(
+            "Discord response contained an out-of-range `code` field".to_owned(),
+        ));
+    }
+
+    let mut acc: i64 = 0;
+    for b in sig_digits.bytes() {
+        acc = acc
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(i64::from(b - b'0')))
+            .ok_or_else(|| {
+                Error::InvalidResponse("Discord response contained an out-of-range `code` field".to_owned())
+            })?;
+    }
+    for _ in 0..shift {
+        acc = acc.checked_mul(10).ok_or_else(|| {
+            Error::InvalidResponse("Discord response contained an out-of-range `code` field".to_owned())
+        })?;
+    }
+
+    Ok(Some(acc))
 }
 
 /// Builds a sanitized [`Error::Http`] from a non-2xx [`HttpResponse`].
