@@ -6,6 +6,12 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-12
+
+Requires `laravel-rust` 0.3. Follows `laravel-notification-channels/discord` 1.8.0 (`full` parity: 15 covered, 2 diverged, 0 planned against 38 PHP 8.5 conformance fixtures).
+
 ### Added
 
-- The package scaffold.
+- `laravel-rust-discord-core`: framework-free `DiscordMessage` builder (`body`, `embed`, `add_embed`, `embeds`, `components`, `to_payload`), validated `Snowflake` identifiers, zeroizing constant-time `BotToken` wrapper, fail-closed redaction and peer error sanitization, validated `Endpoint` / `GatewayEndpoint`, exact decimal 2xx error-code decoding, and `Client` over `Transport` / `GatewayTransport` (`send`, `send_raw`, `get_private_channel`, `get_gateway`, `get_gateway_or_default`, `identify_gateway`).
+- `laravel-rust-discord`: Laravel for Rust 0.3 adapter with `DiscordConfig`, `DiscordServiceProvider`, `Discord` container service, `DiscordChannel` (`DiscordRoute::Channel` and `DiscordRoute::DirectMessage`), `DiscordTarget`, dedicated no-redirect `DiscordTransport`, `SetupCommand` (`discord:setup`), optional `gateway` feature providing the zero-logging RFC 6455 `WebSocketGatewayTransport` (Discord Gateway v10 `Hello -> Identify -> READY` with OP 1 heartbeat servicing), and `testing::fake()` guarded to `APP_ENV=testing`.
+- Conformance oracle in `conformance/` (38 PHP 8.5 fixtures), internal threat model (`design/threat-model.md`), two fuzz targets with seed corpora (`fuzz/`), compiled `quickstart` example, and user documentation (`docs/`).

@@ -1,6 +1,6 @@
 tagline = "Rust port of laravel-notification-channels/discord: Discord Bot API notification channel"
 lead = "Send Discord Bot API notifications from Laravel for Rust with a fluent message builder for body text, embeds, and components, direct-message channel resolution via POST /users/@me/channels, and the discord:setup Gateway v10 command. Tested against 38 PHP-generated fixtures with validated snowflakes and fail-closed bot token redaction."
-install = 'laravel-rust-discord = { git = "https://github.com/bowerbird-si/laravel-rust-discord" }'
+install = 'laravel-rust-discord = "0.1"'
 
 [[feature]]
 title = "Body, embeds, and components"

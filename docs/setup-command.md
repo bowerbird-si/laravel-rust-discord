@@ -12,7 +12,7 @@ To keep default installs free of WebSocket dependencies, the live TLS RFC 6455 t
 
 ```toml
 [dependencies]
-laravel-rust-discord = { git = "https://github.com/bowerbird-si/laravel-rust-discord", features = ["gateway"] }
+laravel-rust-discord = { version = "0.1", features = ["gateway"] }
 ```
 
 Without the `gateway` feature, `discord:setup` still runs the token check, interactive invite prompts, and `testing::fake()` paths, and reports an error telling you to enable `features = ["gateway"]` if it needs to open a live WebSocket connection.

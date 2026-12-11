@@ -1,7 +1,7 @@
 # laravel-rust-discord
 
 <!-- kit:badges -->
-[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/laravel-rust-discord/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/laravel-rust-discord/actions/workflows/ci.yml) [![status: pre-release](https://img.shields.io/badge/status-pre--release-orange?style=flat)](#status-and-licence) [![docs](https://img.shields.io/badge/docs-guide-blue?style=flat&logo=readthedocs)](https://github.com/bowerbird-si/laravel-rust-discord/blob/main/docs/index.md) [![PHP parity: full](https://img.shields.io/badge/parity-full%20%C2%B7%2038%20fixtures-brightgreen?style=flat&logo=php)](#php-parity) [![MSRV 1.99](https://img.shields.io/badge/MSRV-1.99-blue?style=flat&logo=rust)](#compatibility) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue?style=flat)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/laravel-rust-discord/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/laravel-rust-discord/actions/workflows/ci.yml) [![status: alpha](https://img.shields.io/badge/status-alpha-orange?style=flat)](#status-and-licence) [![crates.io](https://img.shields.io/crates/v/laravel-rust-discord?style=flat&logo=rust&label=crates.io)](https://crates.io/crates/laravel-rust-discord) [![docs.rs](https://img.shields.io/docsrs/laravel-rust-discord?style=flat&logo=docsdotrs&label=docs.rs)](https://docs.rs/laravel-rust-discord) [![PHP parity: full](https://img.shields.io/badge/parity-full%20%C2%B7%2038%20fixtures-brightgreen?style=flat&logo=php)](#php-parity) [![MSRV 1.99](https://img.shields.io/badge/MSRV-1.99-blue?style=flat&logo=rust)](#compatibility) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue?style=flat)](LICENSE)
 <!-- /kit:badges -->
 
 Rust port of [`laravel-notification-channels/discord`](https://github.com/laravel-notification-channels/discord): Discord Bot API notification channel with message builder, DM channel resolution, and gateway setup command.
@@ -12,7 +12,7 @@ It produces the same wire JSON payloads, REST API requests, DM channel resolutio
 
 ```toml
 [dependencies]
-laravel-rust-discord = { git = "https://github.com/bowerbird-si/laravel-rust-discord" }
+laravel-rust-discord = "0.1"
 serde_json = "1"
 ```
 

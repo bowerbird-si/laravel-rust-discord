@@ -13,7 +13,7 @@ Add `laravel-rust-discord` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-laravel-rust-discord = { git = "https://github.com/bowerbird-si/laravel-rust-discord" }
+laravel-rust-discord = "0.1"
 serde_json = "1"
 ```
 
@@ -21,7 +21,7 @@ If you also want the `discord:setup` console command to connect to Discord's Web
 
 ```toml
 [dependencies]
-laravel-rust-discord = { git = "https://github.com/bowerbird-si/laravel-rust-discord", features = ["gateway"] }
+laravel-rust-discord = { version = "0.1", features = ["gateway"] }
 ```
 
 ## Build your first message
