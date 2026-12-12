@@ -94,10 +94,13 @@ Enable `features = ["gateway"]` if you want `discord:setup` to open a live TLS W
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-18 tests · 38 PHP fixtures · 2 fuzz targets (counted by `kit readme`)
+18 tests · 38 PHP fixtures · 3 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
+## Related packages
+
+- [`laravel-go-discord`](https://github.com/bowerbird-si/laravel-go-discord): the Go version of this package.
 <!-- /kit:related -->
 
 ## Contributing

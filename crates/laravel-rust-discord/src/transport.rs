@@ -396,6 +396,13 @@ mod ws {
             .await
             .map_err(|_| TransportError::Connect("connection to Discord gateway failed".to_owned()))?;
 
+        read_http_upgrade_response(stream, &ws_key).await
+    }
+
+    async fn read_http_upgrade_response<S: AsyncRead + Unpin>(
+        stream: &mut BufReader<S>,
+        ws_key: &str,
+    ) -> Result<(), TransportError> {
         let header_bytes = read_http_header_block(stream).await?;
         let header_str = std::str::from_utf8(&header_bytes)
             .map_err(|_| TransportError::Connect("Discord gateway WebSocket error".to_owned()))?;
@@ -468,6 +475,23 @@ mod ws {
         }
 
         Ok(())
+    }
+
+    /// Drives the gateway parsers over a finite in-memory peer response.
+    #[cfg(fuzzing)]
+    pub(crate) async fn fuzz_gateway_wire(data: &[u8]) {
+        // RFC 6455's sample key makes valid upgrade responses reproducible in the corpus.
+        let mut response = BufReader::new(tokio::io::join(data, tokio::io::sink()));
+        if read_http_upgrade_response(&mut response, "dGhlIHNhbXBsZSBub25jZQ==")
+            .await
+            .is_ok()
+        {
+            let _ = read_next_text_frame(&mut response).await;
+        }
+
+        // Exercise frame decoding independently of whether the input has an HTTP header.
+        let mut frames = BufReader::new(tokio::io::join(data, tokio::io::sink()));
+        let _ = read_next_text_frame(&mut frames).await;
     }
 
     async fn read_http_header_block<S: AsyncRead + Unpin>(
@@ -760,3 +784,6 @@ mod ws {
 
 #[cfg(feature = "gateway")]
 pub use ws::WebSocketGatewayTransport;
+
+#[cfg(all(feature = "gateway", fuzzing))]
+pub(crate) use ws::fuzz_gateway_wire;

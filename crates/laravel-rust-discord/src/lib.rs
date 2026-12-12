@@ -58,6 +58,13 @@ pub use transport::DiscordTransport;
 #[cfg(feature = "gateway")]
 pub use transport::WebSocketGatewayTransport;
 
+/// Exercises gateway wire parsing for the cargo-fuzz target.
+#[cfg(all(feature = "gateway", fuzzing))]
+#[doc(hidden)]
+pub async fn fuzz_gateway_wire(data: &[u8]) {
+    transport::fuzz_gateway_wire(data).await;
+}
+
 /// Returns the version of this crate.
 ///
 /// ```

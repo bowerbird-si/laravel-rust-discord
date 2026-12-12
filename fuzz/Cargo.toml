@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+laravel-rust-discord = { path = "../crates/laravel-rust-discord", features = ["gateway"] }
 laravel-rust-discord-core = { path = "../crates/laravel-rust-discord-core" }
 serde_json = "1"
 
@@ -22,6 +23,13 @@ bench = false
 [[bin]]
 name = "identifiers_and_endpoints"
 path = "fuzz_targets/identifiers_and_endpoints.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gateway_wire"
+path = "fuzz_targets/gateway_wire.rs"
 test = false
 doc = false
 bench = false

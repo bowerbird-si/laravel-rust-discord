@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 exclude = ["fuzz"]
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -17,6 +17,7 @@ laravel-rust = { version = "0.3", default-features = false }
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

@@ -6,6 +6,12 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-12
+
+### Added
+
+- Fuzz the RFC 6455 upgrade response parser and frame decoder with an in-memory peer and a seed corpus. The gateway wire behavior and public API are unchanged.
+
 ## [0.1.0] - 2026-12-12
 
 Requires `laravel-rust` 0.3. Follows `laravel-notification-channels/discord` 1.8.0 (`full` parity: 15 covered, 2 diverged, 0 planned against 38 PHP 8.5 conformance fixtures).
