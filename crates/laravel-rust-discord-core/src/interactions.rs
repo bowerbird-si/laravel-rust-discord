@@ -19,7 +19,7 @@ pub const DEFAULT_MAX_INTERACTION_BODY_BYTES: usize = 256 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum InteractionVerifyError {
-    /// The public key is malformed or has small order.
+    /// The public key is malformed, noncanonical, or has small order.
     #[error("invalid Discord interaction public key")]
     InvalidPublicKey,
     /// The signature is malformed or did not match the key and message.
@@ -58,12 +58,14 @@ impl InteractionVerifier {
     ///
     /// # Errors
     /// Returns [`InteractionVerifyError::InvalidPublicKey`] for invalid hex, a point that cannot
-    /// be decompressed, or a small-order public key.
+    /// be decompressed, a noncanonical encoding, or a small-order public key.
     pub fn new(public_key: &str) -> Result<Self, InteractionVerifyError> {
         let invalid = InteractionVerifyError::InvalidPublicKey;
         let bytes = decode_hex(public_key).ok_or(invalid)?;
         let public_key = VerifyingKey::from_bytes(&bytes).map_err(|_| invalid)?;
-        if public_key.is_weak() {
+        // Dalek accepts ZIP-215 point encodings when decoding a key. Require the canonical
+        // encoding of the decoded point for Discord application keys.
+        if public_key.is_weak() || public_key.to_edwards().compress().to_bytes() != bytes {
             return Err(invalid);
         }
         Ok(Self {

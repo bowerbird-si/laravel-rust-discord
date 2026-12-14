@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use laravel_rust_discord_core::interactions::{InteractionVerifier, InteractionVerifyError as Error};
 
 const NOW: u64 = 1_800_000_000;
@@ -63,12 +63,18 @@ fn rejects_malformed_and_weak_keys() {
     identity[0] = 1;
     let mut off_curve = [0; 32];
     off_curve[0] = 2;
+    // y = 2^255 - 16 encodes the same point as y = 3 under ZIP-215.
+    let mut noncanonical = [0xff; 32];
+    noncanonical[0] = 0xf0;
+    noncanonical[31] = 0x7f;
+    assert!(!VerifyingKey::from_bytes(&noncanonical).unwrap().is_weak());
     for invalid in [
         valid_key[..63].to_owned(),
         format!(" {valid_key}"),
         format!("{}g", &valid_key[..63]),
         hex(&identity),
         hex(&off_curve),
+        hex(&noncanonical),
     ] {
         assert_eq!(
             InteractionVerifier::new(&invalid).err(),

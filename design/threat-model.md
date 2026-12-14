@@ -102,7 +102,8 @@ configuration values.
 ### Inbound HTTP interactions
 
 - The Discord application public key comes from trusted application configuration. The request
-  headers, timestamp, and body are untrusted. A missing, malformed, or small-order key fails closed.
+  headers, timestamp, and body are untrusted. Keys with invalid point encodings or small order
+  fail closed, as does a missing key.
 - The middleware requires exactly one ASCII value for each signature header. The core accepts only
   fixed-width hexadecimal signatures and 1–20 ASCII decimal timestamp digits that fit in a `u64`.
 - `ed25519-dalek` verifies the exact timestamp bytes followed by the raw body using `verify_strict`.
