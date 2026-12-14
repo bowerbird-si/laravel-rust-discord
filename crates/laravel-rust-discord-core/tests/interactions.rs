@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use laravel_rust_discord_core::interactions::{InteractionVerifier, InteractionVerifyError as Error};
 
 const NOW: u64 = 1_800_000_000;
@@ -192,12 +192,26 @@ fn rejects_a_signature_with_a_noncanonical_scalar() {
 
 #[test]
 fn rejects_a_small_order_signature_point() {
-    let mut signature = sign(STAMP, PING);
-    // Replace R with the canonical encoding of the identity point.
-    signature[..32].fill(0);
-    signature[0] = 1;
+    // Valid Ed25519 equation `[S]B == R + [k]A` for `key()` (seed `[7; 32]`), `STAMP`, and `PING`
+    // where `R` is the canonical identity point (order 1, small-order) and `S = (k * a) mod L`.
+    // Ordinary non-strict Ed25519 verification accepts this signature, while `verify_strict` must
+    // reject it.
+    let small_order_sig_bytes: [u8; 64] = [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x92, 0xd0,
+        0xcb, 0xc9, 0xf7, 0x4e, 0x96, 0xdb, 0x0a, 0xa9, 0x6c, 0x3a, 0xec, 0x1b, 0xb3, 0x7a, 0x88, 0xbf, 0xcb,
+        0xd7, 0x0f, 0x32, 0xdc, 0xb2, 0x58, 0x19, 0xe6, 0xf4, 0x6b, 0xcd, 0xfd, 0x06,
+    ];
+    let dalek_sig = Signature::from_bytes(&small_order_sig_bytes);
+    let message = [STAMP.as_bytes(), PING].concat();
+    assert!(
+        key().verifying_key().verify(&message, &dalek_sig).is_ok(),
+        "fixture must pass ordinary Ed25519 verification so it genuinely guards verify_strict"
+    );
     assert_eq!(
-        verifier().verify_at(&hex(&signature), STAMP, PING, NOW).err(),
+        verifier()
+            .verify_at(&hex(&small_order_sig_bytes), STAMP, PING, NOW)
+            .err(),
         Some(Error::InvalidSignature),
     );
 }

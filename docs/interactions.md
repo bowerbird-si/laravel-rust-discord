@@ -61,14 +61,23 @@ The middleware accepts bodies up to 256 KiB and timestamps within 300 seconds of
 Use `with_max_body_bytes` and `with_max_clock_skew` to adjust the limits. Keep freshness checking
 enabled on public endpoints and use `with_max_clock_skew(None)` for offline verification.
 
+The middleware checks incoming requests in order:
+
+1. Non-POST methods are rejected before reading headers or body.
+2. Configured public-key availability and the presence of a single ASCII `X-Signature-Ed25519` header and a single ASCII `X-Signature-Timestamp` header are checked before reading the body.
+3. The body is buffered up to the byte limit (so a POST with a usable key and both single ASCII headers whose body exceeds the limit returns `413` before signature verification runs).
+4. The Ed25519 signature and timestamp freshness window are verified over the original bytes.
+5. The authenticated JSON body is classified as a PING or forwarded unchanged.
+
 | Request | Result |
 | --- | --- |
+| Non-POST request that reaches the middleware | `405 Method Not Allowed`, `Allow: POST` |
+| Missing or invalid configured key, or missing, repeated, or non-ASCII `X-Signature-Ed25519` / `X-Signature-Timestamp` header (checked before body size) | `401 Unauthorized` |
+| POST body over the byte limit (after the key and single ASCII signature/timestamp header checks pass, before signature verification) | `413 Payload Too Large` |
+| Unreadable body stream before authentication, malformed or invalid signature/timestamp value, or timestamp outside the freshness window | `401 Unauthorized` |
+| Authenticated JSON with invalid syntax, duplicate keys, a non-object root, or excessive nesting | `400 Bad Request` |
 | Valid signed PING containing top-level integer `"type": 1` | `200 OK`, `Content-Type: application/json`, body `{"type":1}` |
 | Other authenticated JSON object | Your handler receives the original bytes |
-| Missing, repeated, malformed or invalid signature headers, timestamp outside the freshness window, missing or invalid key, or unreadable body before authentication | `401 Unauthorized` |
-| Non-POST request that reaches the middleware | `405 Method Not Allowed`, `Allow: POST` |
-| Request body over the byte limit | `413 Payload Too Large` |
-| Authenticated JSON with invalid syntax, duplicate keys, a non-object root, or excessive nesting | `400 Bad Request` |
 
 The middleware checks the method before reading the body. Every response it generates carries
 `Cache-Control: no-store`. Header parsing and failure responses use fixed diagnostics without
