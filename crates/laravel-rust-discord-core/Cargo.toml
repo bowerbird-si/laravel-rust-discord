@@ -14,7 +14,12 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+interactions = ["dep:ed25519-dalek"]
+
 [dependencies]
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 subtle = "2"

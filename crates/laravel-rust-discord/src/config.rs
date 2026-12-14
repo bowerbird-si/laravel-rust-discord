@@ -48,6 +48,12 @@ pub struct DiscordConfig {
     /// Bot token (`DISCORD_BOT_TOKEN`, fallback `DISCORD_TOKEN`). Redacted from `Debug`.
     #[env(with = read_token)]
     pub token: Option<String>,
+    /// Ed25519 application public key for HTTP interactions (`DISCORD_INTERACTIONS_PUBLIC_KEY`).
+    ///
+    /// Pass this value to `InteractionMiddleware::new` when mounting the interaction route.
+    #[cfg(feature = "interactions")]
+    #[env("DISCORD_INTERACTIONS_PUBLIC_KEY")]
+    pub interactions_public_key: Option<String>,
     /// Discord REST API base URI (`DISCORD_BASE_URI`). Defaults to `https://discord.com/api`.
     ///
     /// Must be `https://` or `http://` on a numeric loopback IP (`127.0.0.0/8` or `::1`).

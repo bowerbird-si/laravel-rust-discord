@@ -237,10 +237,10 @@ tests = [
 
 [[ability]]
 id = "setup.gateway_identify"
-upstream = "SetupCommand sends legacy OP 2 Identify before reading and treats OP 10 Hello as identification success"
+upstream = "SetupCommand identifies the bot on the Discord Gateway"
 status = "diverged"
 core = false
-reason = "Discord sends OP 10 Hello before authenticating the token, so PHP's check can report success for a revoked token. Rust implements Discord Gateway v10 (`?v=10&encoding=json`): reads OP 10 Hello first, sends OP 2 Identify with `intents: 0` and `os`/`browser`/`device` properties, and requires OP 0 READY (failing on close code 4004, OP 9 Invalid Session, or timeout)."
+reason = "The setup command implements Discord Gateway v10 (`?v=10&encoding=json`): reads OP 10 Hello first, sends OP 2 Identify with `intents: 0` and `os`/`browser`/`device` properties, and requires OP 0 READY (failing on close code 4004, OP 9 Invalid Session, or timeout)."
 tests = [
   "crates/laravel-rust-discord-core/tests/conformance.rs::gateway_discovery_and_identify_v10_handshake",
   "crates/laravel-rust-discord/tests/adapter.rs::setup_command_live_v10_gateway_handshake_and_zero_trace_logging",

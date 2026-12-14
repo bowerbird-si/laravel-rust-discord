@@ -32,6 +32,8 @@
 mod client;
 mod error;
 mod gateway;
+#[cfg(feature = "interactions")]
+pub mod interactions;
 mod message;
 mod secret;
 mod snowflake;

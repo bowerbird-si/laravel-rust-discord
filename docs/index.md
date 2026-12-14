@@ -8,6 +8,7 @@ Rust port of [`laravel-notification-channels/discord`](https://github.com/larave
 | Build text messages, embeds, and interactive components | [Messages](messages.md) |
 | Configure bot tokens, custom endpoints, and timeouts | [Configuration](configuration.md) |
 | Invite a bot and identify it over Discord's gateway | [Setup command](setup-command.md) |
+| Receive signed Discord HTTP interactions | [HTTP interactions](interactions.md) |
 | Follow end-to-end patterns for alerts, DMs, and queued sends | [Cookbook](cookbook.md) |
 | Intercept notifications and gateway calls in tests | [Testing](testing.md) |
 | Move code from `laravel-notification-channels/discord` in PHP | [Migrating from PHP](migrating-from-php.md) |

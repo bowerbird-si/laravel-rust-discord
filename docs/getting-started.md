@@ -13,7 +13,7 @@ Add `laravel-rust-discord` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-laravel-rust-discord = "0.1"
+laravel-rust-discord = "0.2"
 serde_json = "1"
 ```
 
@@ -21,7 +21,7 @@ If you also want the `discord:setup` console command to connect to Discord's Web
 
 ```toml
 [dependencies]
-laravel-rust-discord = { version = "0.1", features = ["gateway"] }
+laravel-rust-discord = { version = "0.2", features = ["gateway"] }
 ```
 
 ## Build your first message
@@ -114,6 +114,7 @@ This snippet assumes a booted Laravel for Rust `Application` with `DiscordServic
 
 ## Next
 
+- [HTTP interactions](interactions.md) for signed requests from Discord.
 - Read [Messages](messages.md) for embeds, components, and wire payload rules.
 - Read [Configuration](configuration.md) for environment variables and timeouts.
 - Read [Setup command](setup-command.md) to invite and identify a new bot with `discord:setup`.

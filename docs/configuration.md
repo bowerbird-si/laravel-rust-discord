@@ -13,6 +13,10 @@ Configure `laravel-rust-discord` through environment variables or `DiscordConfig
 | `DISCORD_TIMEOUT` | `30` | Total per-request HTTP and gateway timeout in seconds (must be greater than zero). |
 | `DISCORD_CONNECT_TIMEOUT` | `10` | TCP and TLS connect timeout in seconds (must be greater than zero). |
 
+For inbound HTTP interactions, set `DISCORD_INTERACTIONS_PUBLIC_KEY` and follow the
+[route setup guide](interactions.md). This setting is available with the optional `interactions`
+feature.
+
 ## Programmatic configuration
 
 Adjust `DiscordConfig` inside `Application::configure().with_config(...)`:

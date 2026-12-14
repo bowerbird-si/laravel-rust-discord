@@ -16,6 +16,7 @@ authors.workspace = true
 
 [features]
 default = []
+interactions = ["dep:http-body-util", "laravel-rust-discord-core/interactions"]
 # Enables the live RFC 6455 WebSocket transport used by `discord:setup` to identify a bot over Discord's Gateway v10.
 gateway = [
     "dep:base64",
@@ -33,8 +34,9 @@ gateway = [
 [dependencies]
 base64 = { version = "0.23", optional = true }
 getrandom = { version = "0.4", optional = true }
+http-body-util = { version = "0.1", optional = true }
 laravel-rust = { workspace = true }
-laravel-rust-discord-core = { path = "../laravel-rust-discord-core", version = "0.1.1" }
+laravel-rust-discord-core = { path = "../laravel-rust-discord-core", version = "0.2.0" }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -47,9 +49,11 @@ webpki-roots = { version = "1", optional = true }
 zeroize = { version = "1", optional = true }
 
 [dev-dependencies]
+futures-util = { version = "0.3", default-features = false }
 axum = "0.8"
 base64 = "0.23"
 log = "0.4"
+ring = "0.17"
 sha1 = "0.11"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
 url = "2"

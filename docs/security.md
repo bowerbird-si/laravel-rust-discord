@@ -32,6 +32,20 @@ Report security issues privately through GitHub private vulnerability reporting 
 - HTTP response bodies fail closed at the streaming boundary with `TransportError::ResponseTooLarge` above `MAX_RESPONSE_BYTES` (1 MiB), `decode_http_error` checks `MAX_RESPONSE_BYTES` before JSON parsing, and 2xx JSON responses with malformed or out-of-range `"code"` fields fail closed with `Error::InvalidResponse`.
 - WebSocket gateway upgrade headers are capped at 8 KiB, frames and reassembled messages are capped at `MAX_GATEWAY_FRAME_BYTES` (64 KiB), intermediate control/heartbeat frames are capped at 8, TLS certificates are verified against `webpki-roots`, and connect, TLS handshake, and frame exchange run under explicit timeouts.
 
+### HTTP interactions
+
+- With the optional `interactions` feature, the middleware checks for one ASCII value per signature
+  header. The verifier parses fixed-width hexadecimal keys and signatures and uses
+  `ed25519-dalek`'s `verify_strict` over the timestamp as received followed by the raw body bytes.
+- The verifier rejects timestamps more than five minutes in the past or future by default. Keep the
+  server clock synchronized and make side-effecting handlers idempotent for deliveries within the
+  window.
+- The middleware checks the body size hint before reading and enforces a 256 KiB default limit
+  while reading frames. It answers PING only after verification and rejects malformed JSON and
+  duplicate keys. Other authenticated JSON objects reach the handler with their body bytes intact.
+
+See [HTTP interactions](interactions.md) for route setup and response codes.
+
 ### Testing fake guard
 
 - `testing::fake()` refuses to install outside `APP_ENV=testing`, and a poisoned fake state lock fails closed rather than falling through to live network transports.

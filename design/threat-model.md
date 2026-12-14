@@ -99,6 +99,23 @@ configuration values.
   connect, TLS, and total operation timeouts.
 - `parse_retry_after` rejects NaN, infinity, negative numbers, and delays above 24 hours.
 
+### Inbound HTTP interactions
+
+- The Discord application public key comes from trusted application configuration. The request
+  headers, timestamp, and body are untrusted. A missing, malformed, or small-order key fails closed.
+- The middleware requires exactly one ASCII value for each signature header. The core accepts only
+  fixed-width hexadecimal signatures and 1–20 ASCII decimal timestamp digits that fit in a `u64`.
+- `ed25519-dalek` verifies the exact timestamp bytes followed by the raw body using `verify_strict`.
+  It enforces canonical signature scalars and rejects small-order keys and signature points.
+- The configurable freshness check rejects timestamps outside an inclusive window of five minutes
+  in either direction by default. The middleware computes freshness after reading the body.
+- The middleware checks the body's lower size hint and each data frame against a configurable byte
+  limit (256 KiB by default). It drops the request on overflow or a body read error.
+- Only a verified request is parsed as JSON. It must be an object with unique keys, including in
+  nested objects. The middleware answers PING only for top-level integer `type: 1` and forwards the
+  original body bytes for other authenticated objects. Authentication errors return a generic
+  HTTP 401 without including the signature, configured key, or body.
+
 ### Testing fake guard
 
 - `testing::fake()` refuses to install unless `APP_ENV=testing` (`Environment::Testing`).
@@ -107,6 +124,9 @@ configuration values.
 
 ## Residual risks and application responsibilities
 
+- **Interaction replays:** A captured valid request can be repeated within the configured freshness
+  window. Keep production clocks synchronized and use application-level idempotency for commands
+  with side effects. Attach verification before any middleware that parses or changes body bytes.
 - **Markdown and mention injection:** Applications interpolating untrusted text into
   `DiscordMessage::body` should sanitize mentions or restrict mention permissions on the bot.
 - **Secrets in payloads:** Message content, embeds, and components are delivered to Discord and

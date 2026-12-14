@@ -12,7 +12,7 @@ It produces the same wire JSON payloads, REST API requests, DM channel resolutio
 
 ```toml
 [dependencies]
-laravel-rust-discord = "0.1"
+laravel-rust-discord = "0.2"
 serde_json = "1"
 ```
 
@@ -62,11 +62,11 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/larav
 
 ## Differences from PHP
 
-- **Gateway identify handshake (`setup.gateway_identify`):** PHP 1.8.0 sends a legacy OP 2 Identify frame (without `intents`, using `$`-prefixed properties) before reading and treats OP 10 `Hello` as success. Because Discord sends `Hello` before authenticating the token, that check can report success for a revoked token. Rust implements Discord Gateway v10 (`?v=10&encoding=json`): reads OP 10 `Hello` first, sends OP 2 `Identify` with `intents: 0` and `os`/`browser`/`device` properties, and requires OP 0 `READY` (failing on close code `4004`, OP 9 `Invalid Session`, or timeout).
+- **Gateway identify handshake (`setup.gateway_identify`):** The setup command implements Discord Gateway v10 (`?v=10&encoding=json`): reads OP 10 `Hello` first, sends OP 2 `Identify` with `intents: 0` and `os`/`browser`/`device` properties, and requires OP 0 `READY` (failing on close code `4004`, OP 9 `Invalid Session`, or timeout).
 - **WebSocket factory (`setup.get_socket`):** Instead of a subclassable `SetupCommand::getSocket($gateway)` factory returning `WebSocket\Client`, Rust injects the `GatewayTransport` trait, with a zero-logging RFC 6455 `WebSocketGatewayTransport` behind the optional `gateway` Cargo feature so default installs carry zero WebSocket dependencies.
 - **Snowflake ID validation:** Channel IDs, user IDs, and OAuth client IDs are validated as Discord snowflakes (`1..=20` ASCII digits, non-zero `u64`) before reaching URL paths or OAuth links, preventing path traversal and query injection.
 - **Token, URL, and error redaction:** `BotToken` wraps credentials in `Zeroizing<String>`, compares bytes with `subtle::ConstantTimeEq`, and redacts `Debug`. Peer HTTP/API error descriptions preserve only an explicit allowlist of recognized harmless Discord descriptions (withholding unrecognized or credential-bearing peer strings). `Endpoint` and `GatewayEndpoint` require `https://` / `wss://` outside numeric loopback (`127.0.0.0/8`, `::1`), reject raw and percent-encoded `.`/`..` path segments, and reject HTTP `3xx` redirects.
-- **Strict 2xx JSON validation and exit codes:** 2xx responses must be valid JSON objects within the 1 MiB limit (`MAX_RESPONSE_BYTES`) and fail closed on malformed or out-of-range `"code"` fields. `build_oauth_authorize_url` omits PHP's stray `?&` separator, `discord:setup` exits with status `1` on failure, and missing gateway URLs emit a fallback warning just like HTTP gateway errors.
+- **Strict 2xx JSON validation and exit codes:** 2xx responses must be valid JSON objects within the 1 MiB limit (`MAX_RESPONSE_BYTES`) and fail closed on malformed or out-of-range `"code"` fields. `build_oauth_authorize_url` builds the OAuth query from the client ID and scopes, `discord:setup` exits with status `1` on failure, and missing gateway URLs emit a fallback warning just like HTTP gateway errors.
 - **Direct-message route helper:** In addition to `DiscordRoute::Channel(Snowflake)` and `Discord::get_private_channel(user_id)`, `DiscordRoute::DirectMessage(Snowflake)` automatically opens the user's DM channel before posting.
 
 ## Installation and configuration
@@ -84,6 +84,11 @@ let _builder = Application::configure().with_providers(|providers| {
 
 Enable `features = ["gateway"]` if you want `discord:setup` to open a live TLS WebSocket connection to Discord's Gateway v10. See the [guide](docs/index.md) for messages, configuration (`DISCORD_BOT_TOKEN`, `DISCORD_BASE_URI`, `DISCORD_GATEWAY_URL`, `DISCORD_TIMEOUT`, `DISCORD_CONNECT_TIMEOUT`), cookbook recipes, `discord:setup`, testing fakes, and security notes.
 
+Enable `features = ["interactions"]` to verify Discord HTTP requests and answer authenticated PINGs.
+Mount `InteractionMiddleware` on a POST route and give it the application public key from
+`DISCORD_INTERACTIONS_PUBLIC_KEY`. See [HTTP interactions](docs/interactions.md) for a route example,
+the five-minute freshness window, and the 256 KiB body limit.
+
 ## Compatibility
 
 <!-- kit:compatibility -->
@@ -94,7 +99,7 @@ Enable `features = ["gateway"]` if you want `discord:setup` to open a live TLS W
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-18 tests · 38 PHP fixtures · 3 fuzz targets (counted by `kit readme`)
+32 tests · 38 PHP fixtures · 3 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

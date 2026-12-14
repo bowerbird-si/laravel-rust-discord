@@ -92,7 +92,7 @@ impl ToChannel<DiscordChannel, DiscordTarget> for DeployFinished {
 
 Two non-core setup abilities intentionally differ from PHP 1.8.0:
 
-- **Gateway v10 `Hello -> Identify -> READY` (`setup.gateway_identify`):** PHP sends legacy OP 2 Identify (without `intents`, using `$`-prefixed properties) before reading and treats OP 10 `Hello` as success, which can exit `0` even for a revoked token. Rust reads OP 10 `Hello` first, sends OP 2 `Identify` with `intents: 0` and `os`/`browser`/`device` properties, and requires OP 0 `READY` (failing on auth close code `4004`, OP 9 `Invalid Session`, or timeout).
+- **Gateway v10 `Hello -> Identify -> READY` (`setup.gateway_identify`):** The setup command reads OP 10 `Hello` first, sends OP 2 `Identify` with `intents: 0` and `os`/`browser`/`device` properties, and requires OP 0 `READY` (failing on auth close code `4004`, OP 9 `Invalid Session`, or timeout).
 - **Injected `GatewayTransport` (`setup.get_socket`):** Instead of a subclassable `getSocket()` method returning `WebSocket\Client`, Rust uses the `GatewayTransport` trait (and optional `gateway` Cargo feature) so the core crate stays dependency-free and testable with `testing::fake()`.
 
 ## Additional Rust and security differences
@@ -102,5 +102,5 @@ Two non-core setup abilities intentionally differ from PHP 1.8.0:
 - **Strict snowflake validation:** Channel IDs, user IDs, and OAuth client IDs must be valid Discord snowflakes (`1..=20` ASCII digits, non-zero `u64`).
 - **Endpoint and redirect safety:** `Endpoint::parse` and `GatewayEndpoint::parse` require `https://` / `wss://` outside numeric loopback (`127.0.0.0/8`, `::1`), reject raw and percent-encoded `.`/`..` path segments, and reject HTTP `3xx` redirects.
 - **Fail-closed error redaction:** Peer HTTP/API error messages preserve only an explicit allowlist of recognized harmless Discord descriptions; unrecognized or credential-bearing peer text returns `error description withheld`.
-- **Setup UX details:** `build_oauth_authorize_url` omits PHP's stray `?&` separator, `discord:setup` exits with POSIX status `1` on failure, and a `GET /gateway` reply that omits `"url"` emits the same fallback warning as an HTTP gateway error.
+- **Setup UX details:** `build_oauth_authorize_url` builds the OAuth query from the client ID and scopes, `discord:setup` exits with POSIX status `1` on failure, and a `GET /gateway` reply that omits `"url"` emits the same fallback warning as an HTTP gateway error.
 - **Strict 2xx JSON validation:** 2xx replies must be valid JSON objects within `MAX_RESPONSE_BYTES` (1 MiB) and fail closed on malformed or out-of-range `"code"` fields.

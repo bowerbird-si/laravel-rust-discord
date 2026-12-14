@@ -23,6 +23,11 @@
 //! connection to Discord's Gateway v10 (`wss://gateway.discord.gg/?v=10&encoding=json`) and
 //! perform the `Hello -> Identify -> READY` handshake without logging credentials.
 //!
+//! # HTTP interactions
+//!
+//! With the optional `interactions` feature, attach `interactions::InteractionMiddleware` to
+//! an endpoint to verify Discord signatures and answer authenticated PING requests.
+//!
 //! # Testing
 //!
 //! [`testing::fake`] intercepts [`DiscordChannel`], [`Discord`] service calls, and `discord:setup`
@@ -30,6 +35,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+#[cfg(feature = "interactions")]
+pub mod interactions;
 pub mod testing;
 
 mod channel;

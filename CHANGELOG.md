@@ -6,6 +6,22 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-14
+
+### Added
+
+- The opt-in `interactions` feature verifies Discord HTTP interaction signatures in the core crate
+  and adds Laravel route middleware in the adapter. The middleware responds to authenticated PING
+  requests and forwards other authenticated JSON objects with their original body bytes.
+- Configurable body limit and timestamp freshness window with defaults of 256 KiB and five minutes.
+
+### Upgrade from 0.1
+
+Update your Cargo dependencies to `0.2`. Existing notification and gateway setup code uses the same
+APIs and configuration. To receive HTTP interactions, enable the new feature, configure the
+application's Ed25519 public key, and mount the middleware on your Discord POST endpoint. See the
+[HTTP interactions guide](docs/interactions.md).
+
 ## [0.1.1] - 2026-12-12
 
 ### Added
