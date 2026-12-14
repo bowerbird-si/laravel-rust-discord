@@ -1,5 +1,6 @@
 //! Ed25519 signature verification for Discord HTTP interactions.
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -12,6 +13,12 @@ pub const DEFAULT_MAX_CLOCK_SKEW: Duration = Duration::from_secs(300);
 
 /// Default maximum Discord interaction request body size (256 KiB).
 pub const DEFAULT_MAX_INTERACTION_BODY_BYTES: usize = 256 * 1024;
+
+// The Ed25519 subgroup order L, encoded in little-endian byte order.
+const SCALAR_ORDER: [u8; 32] = [
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+];
 
 /// Why a Discord HTTP interaction could not be authenticated or parsed.
 ///
@@ -45,7 +52,10 @@ pub enum InteractionVerifyError {
 /// Verifies Discord's signatures with an application public key and a freshness window.
 ///
 /// Obtain the public key from the Discord Developer Portal. Pass the original header strings and
-/// raw request body bytes to [`Self::verify`].
+/// raw request body bytes to [`Self::verify`]. Verification uses only these public inputs,
+/// with no private signing key present. Parsing can branch on public input and errors use fixed
+/// diagnostics. The verifier checks the canonical scalar bound `S < L` independently of
+/// dependency features, then calls `ed25519-dalek`'s `verify_strict`.
 #[derive(Clone)]
 pub struct InteractionVerifier {
     public_key: VerifyingKey,
@@ -137,7 +147,12 @@ impl InteractionVerifier {
             return Err(InteractionVerifyError::TimestampOutsideWindow);
         }
         let invalid = InteractionVerifyError::InvalidSignature;
-        let signature = Signature::from_bytes(&decode_hex(signature).ok_or(invalid)?);
+        let sig_bytes: [u8; 64] = decode_hex(signature).ok_or(invalid)?;
+        let signature = Signature::from_bytes(&sig_bytes);
+        // Cargo feature unification can enable Dalek's legacy scalar decoding.
+        if !is_canonical_scalar(signature.s_bytes()) {
+            return Err(invalid);
+        }
         // Discord signs plain Ed25519 over these two byte slices in order. Dalek's strict
         // verifier takes one contiguous slice.
         let message = [timestamp.as_bytes(), raw_body].concat();
@@ -158,7 +173,7 @@ impl VerifiedInteraction<'_> {
     ///
     /// # Errors
     /// Returns [`InteractionVerifyError::InvalidJson`] for malformed JSON, non-object roots, or
-    /// duplicate members in any object (including nested objects).
+    /// duplicate members in any object (including nested objects), or excessive nesting.
     pub fn is_ping(&self) -> Result<bool, InteractionVerifyError> {
         let invalid = InteractionVerifyError::InvalidJson;
         let mut deserializer = serde_json::Deserializer::from_slice(self.raw_body);
@@ -170,6 +185,10 @@ impl VerifiedInteraction<'_> {
         deserializer.end().map_err(|_| invalid)?;
         Ok(is_ping)
     }
+}
+
+fn is_canonical_scalar(scalar: &[u8; 32]) -> bool {
+    scalar.iter().rev().cmp(SCALAR_ORDER.iter().rev()) == Ordering::Less
 }
 
 fn parse_timestamp(timestamp: &str) -> Result<u64, InteractionVerifyError> {
@@ -263,5 +282,27 @@ impl<'de> Visitor<'de> for ShapeVisitor {
 
     fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
         Ok(JsonShape::Other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SCALAR_ORDER, is_canonical_scalar};
+
+    #[test]
+    fn scalar_comparison_is_strict_and_little_endian() {
+        let mut below_order = SCALAR_ORDER;
+        below_order[0] -= 1;
+        let mut above_order = SCALAR_ORDER;
+        above_order[0] += 1;
+        let mut lower_high_byte = [0xff; 32];
+        lower_high_byte[31] = 0x0f;
+
+        assert!(is_canonical_scalar(&[0; 32]));
+        assert!(is_canonical_scalar(&below_order));
+        assert!(is_canonical_scalar(&lower_high_byte));
+        assert!(!is_canonical_scalar(&SCALAR_ORDER));
+        assert!(!is_canonical_scalar(&above_order));
+        assert!(!is_canonical_scalar(&[0xff; 32]));
     }
 }

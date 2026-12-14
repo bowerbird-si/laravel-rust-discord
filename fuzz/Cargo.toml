@@ -10,7 +10,8 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 laravel-rust-discord = { path = "../crates/laravel-rust-discord", features = ["gateway"] }
-laravel-rust-discord-core = { path = "../crates/laravel-rust-discord-core" }
+laravel-rust-discord-core = { path = "../crates/laravel-rust-discord-core", features = ["interactions"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 serde_json = "1"
 
 [[bin]]
@@ -30,6 +31,20 @@ bench = false
 [[bin]]
 name = "gateway_wire"
 path = "fuzz_targets/gateway_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "interactions_verify"
+path = "fuzz_targets/interactions_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "interactions_json"
+path = "fuzz_targets/interactions_json.rs"
 test = false
 doc = false
 bench = false

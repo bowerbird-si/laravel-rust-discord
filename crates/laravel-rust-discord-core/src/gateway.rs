@@ -412,7 +412,8 @@ pub fn parse_gateway_ready(raw_frame: &str, token: &BotToken) -> Result<(), Erro
 
 /// Builds the Discord OAuth2 bot invite URL for a validated application [`Snowflake`] client ID.
 ///
-/// PHP: `SetupCommand::handle()` invite link (without PHP's stray `?&` query separator).
+/// PHP: `SetupCommand::handle()` invite link. The query starts with `?client_id=` and
+/// appends the `scope` and `permissions` parameters with `&` separators.
 ///
 /// ```
 /// use laravel_rust_discord_core::{Snowflake, build_oauth_authorize_url};

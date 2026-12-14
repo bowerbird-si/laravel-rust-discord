@@ -99,7 +99,7 @@ the five-minute freshness window, and the 256 KiB body limit.
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-32 tests · 38 PHP fixtures · 3 fuzz targets (counted by `kit readme`)
+38 tests · 38 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

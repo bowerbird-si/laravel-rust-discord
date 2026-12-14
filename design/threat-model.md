@@ -106,16 +106,35 @@ configuration values.
   fail closed, as does a missing key.
 - The middleware requires exactly one ASCII value for each signature header. The core accepts only
   fixed-width hexadecimal signatures and 1–20 ASCII decimal timestamp digits that fit in a `u64`.
-- `ed25519-dalek` verifies the exact timestamp bytes followed by the raw body using `verify_strict`.
-  It enforces canonical signature scalars and rejects small-order keys and signature points.
+- Ed25519 verification operates on public inputs: the public key, signature, timestamp and raw
+  body. The receiver has no private signing key. Parsing branches on these inputs and reports
+  fixed diagnostics without secret-dependent branching. The core independently checks the
+  canonical scalar bound `S < L` even if Cargo enables Dalek's legacy compatibility feature.
+  It calls `verify_strict` over the exact timestamp bytes followed by the raw body, which rejects
+  small-order keys and signature points.
 - The configurable freshness check rejects timestamps outside an inclusive window of five minutes
   in either direction by default. The middleware computes freshness after reading the body.
-- The middleware checks the body's lower size hint and each data frame against a configurable byte
-  limit (256 KiB by default). It drops the request on overflow or a body read error.
+- The middleware rejects non-POST requests with HTTP 405 and `Allow: POST` before reading the
+  body. It checks the body's lower size hint and each data frame against a configurable byte
+  limit (256 KiB by default). Overflow returns HTTP 413 and a body read error returns HTTP 401.
+  All middleware-generated responses carry `Cache-Control: no-store`.
+- In `laravel-rust-http` 0.3.0, global `SpoofMethods` can buffer URL-encoded POST bodies with a
+  known length up to the framework's default 2 MiB limit before route middleware runs. On a
+  dedicated receiver, use `Application::configure().with_middleware(...)` to call
+  `middleware.remove::<SpoofMethods>()` and let the route enforce its streaming byte cap first.
+  If form method overrides are required elsewhere in the application, cap requests to the
+  interaction path at the server or reverse proxy before any Laravel body reader runs.
 - Only a verified request is parsed as JSON. It must be an object with unique keys, including in
-  nested objects. The middleware answers PING only for top-level integer `type: 1` and forwards the
+  nested objects. Excessive nesting returns HTTP 400. The middleware answers PING only for top-level integer `type: 1` and forwards the
   original body bytes for other authenticated objects. Authentication errors return a generic
   HTTP 401 without including the signature, configured key, or body.
+
+### Interaction fuzz coverage
+
+- `interactions_verify` mutates the encoded public key, Ed25519 signature, timestamp, and raw body
+  with a seed for a valid signed request.
+- `interactions_json` signs every mutated body with a fixed test key before classifying it. Seeds
+  cover PING, command data, escaped duplicate keys, malformed JSON, and excessive nesting.
 
 ### Testing fake guard
 

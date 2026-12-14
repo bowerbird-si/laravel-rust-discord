@@ -168,6 +168,15 @@ fn rejects_a_signature_with_a_noncanonical_scalar() {
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
     ];
     let mut signature = sign(STAMP, PING);
+    let mut signature_at_order = signature;
+    signature_at_order[32..].copy_from_slice(&order);
+    assert_eq!(
+        verifier()
+            .verify_at(&hex(&signature_at_order), STAMP, PING, NOW)
+            .err(),
+        Some(Error::InvalidSignature),
+    );
+
     let mut carry = 0;
     for (byte, order_byte) in signature[32..].iter_mut().zip(order) {
         let sum = u16::from(*byte) + u16::from(order_byte) + carry;
@@ -175,6 +184,18 @@ fn rejects_a_signature_with_a_noncanonical_scalar() {
         carry = sum >> 8;
     }
     assert_eq!(carry, 0);
+    assert_eq!(
+        verifier().verify_at(&hex(&signature), STAMP, PING, NOW).err(),
+        Some(Error::InvalidSignature),
+    );
+}
+
+#[test]
+fn rejects_a_small_order_signature_point() {
+    let mut signature = sign(STAMP, PING);
+    // Replace R with the canonical encoding of the identity point.
+    signature[..32].fill(0);
+    signature[0] = 1;
     assert_eq!(
         verifier().verify_at(&hex(&signature), STAMP, PING, NOW).err(),
         Some(Error::InvalidSignature),

@@ -20,13 +20,25 @@ Register a POST route in the Laravel API group so Discord can call it without a 
 This snippet loads `DiscordConfig` directly for a receiver that only needs the public key. If you have
 already registered `DiscordServiceProvider` for notifications, it loads the section for you.
 
+In `laravel-rust-http` 0.3.0, global `SpoofMethods` runs before routing. It can buffer
+`application/x-www-form-urlencoded` POST bodies with a known length up to the framework's
+default 2 MiB limit. On a dedicated receiver, remove `SpoofMethods` as shown below so the
+interaction middleware can enforce its own byte limit as it reads the body. This disables form
+method overrides across that application. If you need global form method overrides, enforce the
+interaction byte limit for this path at the HTTP server or reverse proxy before Laravel receives
+the request.
+Apply that limit to streamed requests as well as requests with a `Content-Length` header.
+
 ```rust
-use laravel::Application;
+use laravel::{Application, http::middleware::SpoofMethods};
 use laravel_rust_discord::{DiscordConfig, interactions::InteractionMiddleware};
 
 let _builder = Application::configure()
     .with_config(|config, env| {
         config.set(DiscordConfig::from_env(env));
+    })
+    .with_middleware(|middleware, _| {
+        middleware.remove::<SpoofMethods>();
     })
     .with_routing(|routing, config| {
         let middleware = InteractionMiddleware::new(
@@ -53,9 +65,16 @@ enabled on public endpoints and use `with_max_clock_skew(None)` for offline veri
 | --- | --- |
 | Valid signed PING containing top-level integer `"type": 1` | `200 OK`, `Content-Type: application/json`, body `{"type":1}` |
 | Other authenticated JSON object | Your handler receives the original bytes |
-| Missing, repeated, malformed or invalid signature headers, expired timestamp, or missing or invalid key | `401 Unauthorized` |
+| Missing, repeated, malformed or invalid signature headers, timestamp outside the freshness window, missing or invalid key, or unreadable body before authentication | `401 Unauthorized` |
+| Non-POST request that reaches the middleware | `405 Method Not Allowed`, `Allow: POST` |
 | Request body over the byte limit | `413 Payload Too Large` |
-| Unreadable body or authenticated JSON with invalid syntax, duplicate keys, or a non-object root | `400 Bad Request` |
+| Authenticated JSON with invalid syntax, duplicate keys, a non-object root, or excessive nesting | `400 Bad Request` |
+
+The middleware checks the method before reading the body. Every response it generates carries
+`Cache-Control: no-store`. Header parsing and failure responses use fixed diagnostics without
+secret-dependent branching. Ed25519 verification uses the public key, signature, timestamp and
+raw body, with no private signing key present. The verifier checks the canonical scalar bound
+`S < L` independently of dependency features and calls `verify_strict`.
 
 Mount verification before anything that consumes or rewrites the body. Keep the system clock
 synchronized. Use application-level idempotency for actions that should run once because Discord

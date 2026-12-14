@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use http_body_util::BodyExt;
 use laravel::axum::body::{Body, HttpBody};
-use laravel::http::{HeaderMap, HeaderValue, Middleware, Next, Request, Response, StatusCode, header};
+use laravel::http::{
+    HeaderMap, HeaderValue, IntoResponse, Method, Middleware, Next, Request, Response, StatusCode, header,
+};
 
 pub use laravel_rust_discord_core::interactions::{
     DEFAULT_MAX_CLOCK_SKEW, DEFAULT_MAX_INTERACTION_BODY_BYTES, InteractionVerifier, InteractionVerifyError,
@@ -17,16 +19,21 @@ const TIMESTAMP: &str = "x-signature-timestamp";
 /// Verifies Discord HTTP interactions and responds to authenticated PINGs.
 ///
 /// Attach this middleware to the interaction endpoint before any middleware that parses or changes
-/// the body. Mount it on a route without session-based CSRF checks. An unconfigured middleware
-/// rejects every request with HTTP 401.
+/// the body. Mount it on a route without session-based CSRF checks. The middleware accepts POST
+/// requests and rejects non-POST requests with HTTP 405 before reading the body. An unconfigured
+/// middleware rejects POST requests with HTTP 401. Every response produced by the middleware
+/// carries `Cache-Control: no-store`.
 ///
 /// ```
-/// use laravel::Application;
+/// use laravel::{Application, http::middleware::SpoofMethods};
 /// use laravel_rust_discord::{DiscordConfig, interactions::InteractionMiddleware};
 ///
 /// let _builder = Application::configure()
 ///     .with_config(|config, env| {
 ///         config.set(DiscordConfig::from_env(env));
+///     })
+///     .with_middleware(|middleware, _| {
+///         middleware.remove::<SpoofMethods>();
 ///     })
 ///     .with_routing(|routing, config| {
 ///         let middleware = InteractionMiddleware::new(
@@ -80,9 +87,16 @@ impl InteractionMiddleware {
 
 impl Middleware for InteractionMiddleware {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        let unauthorized = || Response::new(StatusCode::UNAUTHORIZED);
-        let invalid_body = || Response::new(StatusCode::BAD_REQUEST);
-        let too_large = || Response::new(StatusCode::PAYLOAD_TOO_LARGE);
+        if request.method() != Method::POST {
+            let mut response = uncached_response(StatusCode::METHOD_NOT_ALLOWED);
+            response
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("POST"));
+            return Ok(response);
+        }
+
+        let unauthorized = || uncached_response(StatusCode::UNAUTHORIZED);
+        let too_large = || uncached_response(StatusCode::PAYLOAD_TOO_LARGE);
 
         let Some(verifier) = &self.verifier else {
             return Ok(unauthorized());
@@ -101,7 +115,7 @@ impl Middleware for InteractionMiddleware {
         let mut raw = Vec::new();
         while let Some(frame) = body.frame().await {
             let Ok(frame) = frame else {
-                return Ok(invalid_body());
+                return Ok(unauthorized());
             };
             if let Some(data) = frame.data_ref() {
                 if data.len() > self.max_body_bytes - raw.len() {
@@ -116,7 +130,7 @@ impl Middleware for InteractionMiddleware {
         };
         match verified.is_ping() {
             Ok(true) => {
-                let mut pong = Response::new(r#"{"type":1}"#);
+                let mut pong = uncached_response(r#"{"type":1}"#);
                 pong.headers_mut()
                     .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
                 Ok(pong)
@@ -125,9 +139,17 @@ impl Middleware for InteractionMiddleware {
                 let request = laravel::axum::http::Request::from_parts(parts, Body::from(raw));
                 Ok(next.run(Request::from_http(request)).await)
             }
-            Err(_) => Ok(invalid_body()),
+            Err(_) => Ok(uncached_response(StatusCode::BAD_REQUEST)),
         }
     }
+}
+
+fn uncached_response(body: impl IntoResponse) -> Response {
+    let mut response = Response::new(body);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 fn single_header<'headers>(headers: &'headers HeaderMap, name: &'static str) -> Option<&'headers str> {
