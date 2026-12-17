@@ -4,7 +4,7 @@ Install `laravel-rust-discord`, register `DiscordServiceProvider`, set `DISCORD_
 
 ## Prerequisites
 
-- Rust matching the workspace MSRV and a Laravel for Rust 0.3 application (or use `laravel-rust-discord-core` standalone without a framework).
+- Rust matching the workspace MSRV and a Laravel for Rust 0.4 application (or use `laravel-rust-discord-core` standalone without a framework).
 - A Discord application with a Bot User token.
 
 ## Installation
@@ -13,7 +13,7 @@ Add `laravel-rust-discord` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-laravel-rust-discord = "0.2"
+laravel-rust-discord = "0.3"
 serde_json = "1"
 ```
 
@@ -21,7 +21,7 @@ If you also want the `discord:setup` console command to connect to Discord's Web
 
 ```toml
 [dependencies]
-laravel-rust-discord = { version = "0.2", features = ["gateway"] }
+laravel-rust-discord = { version = "0.3", features = ["gateway"] }
 ```
 
 ## Build your first message

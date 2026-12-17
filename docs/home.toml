@@ -1,6 +1,6 @@
 tagline = "Rust port of laravel-notification-channels/discord: Discord Bot API notification channel"
 lead = "Send Discord Bot API notifications from Laravel for Rust with a fluent message builder for body text, embeds, and components, direct-message channel resolution via POST /users/@me/channels, and the discord:setup Gateway v10 command. Tested against 38 PHP-generated fixtures with validated snowflakes and fail-closed bot token redaction."
-install = 'laravel-rust-discord = "0.2"'
+install = 'laravel-rust-discord = "0.3"'
 
 [[feature]]
 title = "Body, embeds, and components"
@@ -19,7 +19,7 @@ title = "Gateway v10 setup command"
 text = "Registers the discord:setup console command with OAuth2 invite links and an optional zero-logging RFC 6455 Hello -> Identify -> READY handshake."
 
 [[feature]]
-title = "Laravel for Rust 0.3 channel"
+title = "Laravel for Rust 0.4 channel"
 text = "Ships DiscordServiceProvider, DiscordChannel, DiscordConfig, dedicated no-redirect HTTP transport, and testing::fake() guarded to APP_ENV=testing."
 
 [[feature]]
