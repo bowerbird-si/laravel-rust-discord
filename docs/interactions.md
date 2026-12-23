@@ -10,7 +10,7 @@ Enable the feature in your application:
 
 ```toml
 [dependencies]
-laravel-rust-discord = { version = "0.2", features = ["interactions"] }
+laravel-rust-discord = { version = "0.4", features = ["interactions"] }
 ```
 
 Set `DISCORD_INTERACTIONS_PUBLIC_KEY` to the 64-character hexadecimal public key under
@@ -20,7 +20,7 @@ Register a POST route in the Laravel API group so Discord can call it without a 
 This snippet loads `DiscordConfig` directly for a receiver that only needs the public key. If you have
 already registered `DiscordServiceProvider` for notifications, it loads the section for you.
 
-In `laravel-rust-http` 0.3.0, global `SpoofMethods` runs before routing. It can buffer
+In `laravel-rust-http` 0.5.0, global `SpoofMethods` runs before routing. It can buffer
 `application/x-www-form-urlencoded` POST bodies with a known length up to the framework's
 default 2 MiB limit. On a dedicated receiver, remove `SpoofMethods` as shown below so the
 interaction middleware can enforce its own byte limit as it reads the body. This disables form

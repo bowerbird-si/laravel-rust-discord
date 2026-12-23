@@ -1,6 +1,6 @@
 # Migrating from PHP
 
-Side-by-side mapping from `laravel-notification-channels/discord` 1.8.0 in PHP to `laravel-rust-discord` on Laravel for Rust 0.3, including deliberate differences.
+Side-by-side mapping from `laravel-notification-channels/discord` 1.8.0 in PHP to `laravel-rust-discord` on Laravel for Rust 0.5, including deliberate differences.
 
 ## Message and channel before/after
 
